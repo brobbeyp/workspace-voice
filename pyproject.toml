@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=45", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "workspace-voice"
+version = "0.1.0"
+description = "Desktop audio and streaming protocol for Workspace Voice"
+authors = [
+    {name = "Workspace Team"},
+]
+license = {text = "MIT"}
+readme = "README.md"
+requires-python = ">=3.10"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+]
+dependencies = [
+    "sounddevice>=0.5,<1",
+    "websockets>=15,<17",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=6.0",
+    "black>=22.0",
+    "flake8>=3.8",
+]
+
+[project.urls]
+Homepage = "https://github.com/workspace/workspace-voice"

@@ -12,3 +12,4 @@ venv/
 *.log.*
 *.bak
 *.backup
+backups/

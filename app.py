@@ -4,12 +4,14 @@ import asyncio
 from collections import Counter
 import os
 import queue
+import subprocess
 import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
 
 from diagnostics import (LOG, LOG_PATH, configure_logging, failure_details,
                          install_hooks, log_exception)
+from memory import MemoryStore
 from settings import load_settings, save_settings
 from voice import (SPEECH_MODEL, ConversationDisconnected, VoiceListError, VoiceSession,
                    conversation_model, device_label, list_voices, session_error)
@@ -51,6 +53,8 @@ class App:
         self.speaker_name = tk.StringVar()
         self.spoken_voice_id = None
         self.spoken_voice = tk.StringVar(value="No audio played yet")
+        self.memory = MemoryStore()
+        self.memory_note = tk.StringVar()
         self.mic_status = tk.StringVar(value="Mic idle")
         self.speaker_status = tk.StringVar(value="Speaker idle")
         root.title("Workspace Voice")
@@ -122,6 +126,10 @@ class App:
         self.mic_button = ttk.Button(panel, text="Reconnect microphone", command=self.choose_microphone, state="disabled")
         self.mic_button.grid(row=10, column=0, columnspan=2, sticky="w")
         ttk.Label(panel, textvariable=self.speaker_status).grid(row=10, column=1, columnspan=2, sticky="e")
+        self.memory_button = ttk.Button(panel, text="Open memory", command=self.open_memory)
+        self.memory_button.grid(row=11, column=0, sticky="nw", pady=(5, 0))
+        self.wrapped_label(panel, self.memory_note).grid(
+            row=11, column=1, columnspan=2, sticky="ew", padx=(8, 0), pady=(5, 0))
         self.show_devices()
         self.load_voices()
         root.after(30, self.poll)
@@ -307,7 +315,9 @@ class App:
             input=next((index for index, identity in self.inputs.values() if identity == self.saved.get("input")), None),
             output=next((index for index, identity in self.outputs.values() if identity == self.saved.get("output")), None),
             input_identity=self.saved.get("input"), output_identity=self.saved.get("output"),
+            memory=self.memory,
         )
+        self.memory_note.set("")
         self.model.set(config["model"])
         # Settings saved from here on apply to the next call, so hold what this one uses
         self.live_devices = {"input": self.mic_name.get(), "output": self.speaker_name.get()}
@@ -327,6 +337,13 @@ class App:
             os.startfile(LOG_PATH)
         except OSError:
             messagebox.showwarning("Workspace Voice", "The local diagnostic log is unavailable.")
+
+    def open_memory(self):
+        try:
+            self.memory.create()
+            subprocess.Popen(["notepad.exe", str(self.memory.path)])
+        except OSError:
+            messagebox.showwarning("Workspace Voice", "The memory file could not be opened.")
 
     def run(self, config):
         import sounddevice as sd
@@ -463,6 +480,8 @@ class App:
                 direction, label = value
                 self.live_devices[direction] = label
                 self.show_devices()
+            elif name == "memory":
+                self.memory_note.set(value)
             elif name == "meter":
                 self.meter["value"] = value
             elif name in ("reply_start", "text"):

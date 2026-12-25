@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, patch
 
 import settings
 from app import App, label_voices
+from memory import MEMORY_TOOLS, MemoryStore
 from voice import (INSTRUCTIONS, SPEECH_MODEL, ConversationDisconnected, VoiceListError, VoiceSession,
                    conversation_model, device_label, list_voices, resolve_device)
 
@@ -26,8 +27,11 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.events = queue.SimpleQueue()
         self.commands = queue.SimpleQueue()
         self.stop = threading.Event()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.store = MemoryStore(Path(folder.name) / "memories.md")
         self.session = VoiceSession(
-            {"input": None}, self.events, self.stop, self.commands, lambda: "test",
+            {"input": None, "memory": self.store}, self.events, self.stop, self.commands, lambda: "test",
         )
 
     async def test_failed_speech_leaves_completed_text_available_to_replay(self):
@@ -35,7 +39,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.session.reply_parts = ["Complete ", "reply."]
         self.session.text = asyncio.Queue()
         self.session.playback.cut()
-        self.session.finish_response({"id": "reply", "status": "completed"})
+        await self.session.finish_response({"id": "reply", "status": "completed"}, AsyncMock())
         self.assertEqual(self.events.get_nowait(), ("reply_complete", None))
 
         async def speak(text, voice, generation, user_stopped):
@@ -110,6 +114,8 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.session.pending_turns["correction"] = (True, None)
         send = AsyncMock()
         await self.session.resolve_turn("correction", "Wait.", send)
+        await self.session.finish_response({"id": "old", "status": "cancelled"}, send)
+        await self.session.resume_turn(send)
         self.assertEqual(self.session.playback.read(4), bytes(4))
         self.assertEqual([call.args[0] for call in send.await_args_list], [
             "response.cancel", "response.create",
@@ -120,7 +126,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.session.pending_turns["speech"] = (False, None)
         send = AsyncMock()
         await self.session.resolve_turn("speech", None, send)
-        send.assert_awaited_once_with("response.create")
+        send.assert_awaited_once_with("response.create", event_id="reply-1")
 
     async def test_missing_speech_stop_releases_paused_playback(self):
         self.session.speech_item = "unfinished"
@@ -178,6 +184,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         closed = []
         sent = []
         payloads = []
+        self.store.path.write_text("- 2026-01-02: Sam plays the cello.\n", encoding="utf-8")
         self.session.config.update(output=None, model="test", openai_key="fake")
 
         def stream(name, callback, **options):
@@ -228,9 +235,9 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("session.update", sent)
                 self.assertIn("response.create", sent)
                 session = next(item["session"] for item in payloads if item["type"] == "session.update")
-                self.assertNotIn("tools", session)
-                self.assertEqual(session["instructions"], INSTRUCTIONS)
-                self.assertNotRegex(json.dumps(session).casefold(), "tutor|memory")
+                self.assertEqual(session["tools"], MEMORY_TOOLS)
+                self.assertTrue(session["instructions"].startswith(INSTRUCTIONS))
+                self.assertIn("2026-01-02: Sam plays the cello.", session["instructions"])
             finally:
                 self.stop.set()
                 await asyncio.wait_for(task, 1)
@@ -384,6 +391,7 @@ class CallTabTests(unittest.TestCase):
             patch("app.load_settings", lambda: settings.load_settings(self.path)),
             patch("app.save_settings", lambda values: settings.save_settings(values, self.path)),
             patch("app.list_voices", lister),
+            patch("app.MemoryStore", lambda: MemoryStore(Path(folder.name) / "memories.md")),
             patch.dict(os.environ),
         ):
             change.start()
@@ -583,6 +591,18 @@ class CallTabTests(unittest.TestCase):
         root.tk.eval(f"ttk::combobox::Post {app.voice_picker}")
         self.assertEqual(root.tk.eval(f"{rows} size"), "4" if refresh else "3")
         root.tk.eval(f"ttk::combobox::Unpost {app.voice_picker}")
+
+    def test_memory_notice_and_open_memory(self):
+        app = self.open_app()
+        app.events.put(("memory", "Remembered: Sam plays the cello."))
+        app.poll()
+        self.assertEqual(app.memory_note.get(), "Remembered: Sam plays the cello.")
+        with patch("app.subprocess.Popen") as opened:
+            app.open_memory()
+            app.memory.path.write_text("- edited by hand\n", encoding="utf-8")
+            app.open_memory()
+        opened.assert_called_with(["notepad.exe", str(app.memory.path)])
+        self.assertEqual(app.memory.path.read_text(encoding="utf-8"), "- edited by hand\n")
 
     def test_unavailable_device_is_marked_until_it_returns(self):
         devices = []

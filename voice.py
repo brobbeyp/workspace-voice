@@ -15,6 +15,7 @@ from urllib.parse import quote, urlencode
 import urllib.request
 
 from diagnostics import LOG, failure_details, redact
+from memory import MEMORY_TOOLS, describe_memory, run_memory_tool
 
 
 RATE = 24000
@@ -23,6 +24,8 @@ TRANSCRIPTION_TIMEOUT = 2.0
 OPEN_TURN_TIMEOUT = 30.0
 REPLY_TIMEOUT = 30.0
 MIC_RETRY_SECONDS = 2.0
+CANCEL_TIMEOUT = 0.5  # Longest a new turn waits for the reply it interrupted to end
+MAX_TOOL_ROUNDS = 3  # Follow-up replies in a row that may call tools again
 BACKCHANNELS = {"mm", "mhm", "mm hmm", "uh huh"}
 NOISE_CAPTIONS = {"[noise]", "[background noise]", "[music]", "[silence]", "[cough]", "[coughing]"}
 SPEECH_MODEL = "eleven_v4_turbo"
@@ -33,6 +36,7 @@ INSTRUCTIONS = (
     "relaxed, flowing sentences with gentle pauses, and no exclamation marks or upbeat openers. "
     "Let the user finish and avoid routine follow-up questions."
 )
+TOOLS_SKIPPED = "The reply was interrupted, so memory was not changed."
 # Higher similarity stays closer to the voice; higher stability is more even and calm
 VOICE_SETTINGS = {"stability": 0.7, "similarity": 0.9}
 
@@ -229,6 +233,12 @@ class VoiceSession:
         self.accepted_turn = False
         self.interrupted_audio = False
         self.turn_lock = asyncio.Lock()
+        self.instructions = INSTRUCTIONS
+        self.follow_up = False  # A tool result is waiting for the assistant to respond to it
+        self.tool_rounds = 0
+        self.requests = {}  # Replies requested but not started, and whether each is still wanted
+        self.request_count = 0
+        self.turn_hold = None  # When to stop waiting for the interrupted reply to end
         self.reply_deadline = None
         self.first_text_received = False
         self.audio_chunks = []  # Track audio chunks for better interruption handling
@@ -260,19 +270,24 @@ class VoiceSession:
 
         loop = asyncio.get_running_loop()
         self.emit("status", "Connecting to OpenAI…")
+        memory, notice = await self.in_memory_order(describe_memory, self.config["memory"])
+        self.instructions = f"{INSTRUCTIONS}\n\n{memory}"
+        if notice:
+            # After a reconnect, keep showing what was just saved
+            self.emit("memory", "\n".join(filter(None, [self.config.get("memory_notice"), notice])))
         url = "wss://api.openai.com/v1/realtime?" + urlencode({"model": self.config["model"]})
         async with connect(url, additional_headers={
             "Authorization": "Bearer " + self.config["openai_key"],
         }, open_timeout=10, close_timeout=2, max_size=2**22) as socket:
             async def send(kind, **payload):
-                if kind == "response.create":
-                    self.reply_deadline = time.monotonic() + REPLY_TIMEOUT
                 await socket.send(json.dumps({"type": kind, **payload}))
 
             await send("session.update", session={
                 "type": "realtime",
                 "output_modalities": ["text"],
-                "instructions": INSTRUCTIONS,
+                "instructions": self.instructions,
+                "tools": MEMORY_TOOLS,
+                "tool_choice": "auto",
                 "audio": {"input": {
                     "format": {"type": "audio/pcm", "rate": RATE},
                     "transcription": {"model": "gpt-4o-mini-transcribe"},
@@ -454,6 +469,11 @@ class VoiceSession:
                             await self.finish_pending_turn(send)
                 if stream is None and time.monotonic() >= retry_at:
                     open_microphone()
+                if self.turn_hold is not None and time.monotonic() >= self.turn_hold:
+                    await self.resume_turn(send)
+                if self.follow_up:
+                    async with self.turn_lock:
+                        await self.send_follow_up(send)
                 try:
                     command, value = self.commands.get_nowait()
                 except queue.Empty:
@@ -472,7 +492,8 @@ class VoiceSession:
                     self.config.update(input=device, input_identity=identity)
                     open_microphone()
                 elif command == "replay":
-                    if self.listening or self.pending_turns or self.response_id or not self.completed_reply:
+                    if (self.listening or self.pending_turns or self.response_id or not self.completed_reply
+                            or self.reply_deadline is not None or self.follow_up or self.turn_lock.locked()):
                         continue
                     self.cut("microphone or replay command")
                     replay = asyncio.Queue()
@@ -483,8 +504,11 @@ class VoiceSession:
                     ))
                 elif command == "interrupt":
                     self.cut("interrupt button")
-                    if self.response_id:
-                        await send("response.cancel", response_id=self.response_id)
+                    self.follow_up = False
+                    if self.turn_hold is not None:
+                        self.turn_hold = None
+                        self.accepted_turn = False
+                    await self.cancel_reply(send)
                     self.emit("status", "Ready")
         finally:
             close_microphone()
@@ -515,8 +539,7 @@ class VoiceSession:
             if not self.accepted_turn:
                 self.interrupted_audio = self.reply_in_progress()
                 self.cut("user turn")
-                if self.response_id:
-                    await send("response.cancel", response_id=self.response_id)
+                await self.cancel_reply(send)
             self.accepted_turn = True
         await self.finish_pending_turn(send)
 
@@ -527,15 +550,50 @@ class VoiceSession:
         if not self.accepted_turn:
             self.emit("status", "Speaking" if self.reply_in_progress() else "Ready")
             return
+        if self.response_id or self.requests:
+            # Already cancelled. Let it end first, so any tool results reach OpenAI before this turn's reply starts
+            if self.turn_hold is None:
+                self.turn_hold = time.monotonic() + CANCEL_TIMEOUT
+            if time.monotonic() < self.turn_hold:
+                self.emit("status", "Thinking")
+                return
+        self.turn_hold = None
         self.accepted_turn = False
+        self.follow_up = False  # The reply to this turn will see any tool results
+        self.tool_rounds = 0
         self.emit("status", "Thinking")
         if self.interrupted_audio:
-            await send("response.create", response={
-                "instructions": INSTRUCTIONS + "\nThe previous spoken reply was interrupted. "
+            await self.request_reply(send, response={
+                "instructions": self.instructions + "\nThe previous spoken reply was interrupted. "
                 "Do not assume the user heard all of it. Respond to their latest turn.",
             })
         else:
-            await send("response.create")
+            await self.request_reply(send)
+
+    async def resume_turn(self, send):
+        """Ask for the reply to a turn that was waiting for the interrupted one to end."""
+        async with self.turn_lock:
+            if self.turn_hold is not None:
+                await self.finish_pending_turn(send)
+
+    async def request_reply(self, send, **payload):
+        self.request_count += 1
+        name = f"reply-{self.request_count}"
+        self.requests[name] = True
+        self.reply_deadline = time.monotonic() + REPLY_TIMEOUT
+        await send("response.create", event_id=name, **payload)
+
+    async def cancel_reply(self, send):
+        """Cancel the current reply, or one that was requested and has not started yet."""
+        if self.requests:
+            self.requests = dict.fromkeys(self.requests, False)
+            await send("response.cancel")
+        elif self.response_id:
+            await send("response.cancel", response_id=self.response_id)
+
+    async def in_memory_order(self, function, *args):
+        """Run memory work off the audio loop, one piece at a time. It finishes even if this call stops first."""
+        return await asyncio.get_running_loop().run_in_executor(self.config["memory"].worker, function, *args)
 
     def reply_in_progress(self):
         return bool(
@@ -577,11 +635,11 @@ class VoiceSession:
                 self.first_text_received = False
                 self.playback.set_paused(bool(self.pending_turns))
                 self.response_id = event["response"]["id"]
-                self.suppressed = False
-                if not self.suppressed:
-                    self.reply_parts = []
-                    self.completed_reply = ""
-                    self.emit("reply_start")
+                # Replies start in the order they were requested
+                wanted = self.requests.pop(next(iter(self.requests), None), True)
+                self.suppressed = not wanted
+                if not wanted:
+                    await send("response.cancel", response_id=self.response_id)
             elif (kind == "response.output_text.delta" and not self.suppressed
                   and event["response_id"] == self.response_id):
                 delta = event["delta"]
@@ -589,6 +647,10 @@ class VoiceSession:
                 if not self.first_text_received:
                     self.first_text_received = True
                     LOG.info("First reply text received")
+                    # Not at response.created: a reply that only calls a tool leaves the last one to replay
+                    self.reply_parts = []
+                    self.completed_reply = ""
+                    self.emit("reply_start")
                 self.reply_parts.append(delta)
                 self.emit("text", delta)
                 if self.text is None:
@@ -599,9 +661,11 @@ class VoiceSession:
                 # Implement better chunked text processing to prevent TTS overload
                 await self.process_text_chunk(delta)
             elif kind == "response.done":
-                self.finish_response(event["response"])
+                await self.finish_response(event["response"], send)
+                await self.resume_turn(send)
             elif kind == "error":
                 error = event.get("error", {})
+                self.requests.pop(error.get("event_id"), None)  # That reply was refused and will not start
                 if error.get("code") != "response_cancel_not_active":
                     LOG.warning("OpenAI sent a session error (type=%s code=%s)",
                                 error.get("type"), error.get("code"))
@@ -613,24 +677,98 @@ class VoiceSession:
         """Process text chunks more efficiently to prevent TTS cutoffs."""
         self.text.put_nowait(delta)
 
-    def finish_response(self, response):
+    async def finish_response(self, response, send):
         if response["id"] != self.response_id:
             return
         self.response_id = None
-        self.reply_deadline = None
+        self.reply_deadline = time.monotonic() + REPLY_TIMEOUT if self.requests else None
+        calls = [item for item in response.get("output") or [] if item.get("type") == "function_call"]
         if self.suppressed:
+            if response["status"] == "completed":
+                await self.run_tools(calls, False, send)
+            elif calls:
+                self.emit("memory", TOOLS_SKIPPED)
             return
         if response["status"] != "completed":
+            if calls:
+                self.emit("memory", TOOLS_SKIPPED)
             self.cut("incomplete reply")
             LOG.warning("OpenAI reply did not complete")
             self.emit("status", "OpenAI did not complete the reply.")
             return
+        # "Commentary" is an interim remark such as "one moment", so the answer is still to come
+        answered = self.text is not None and not any(
+            item.get("phase") == "commentary" for item in response.get("output") or [])
         if self.text is not None:
             self.text.put_nowait(None)
             self.text = None
-        self.completed_reply = "".join(self.reply_parts).strip()
-        if self.completed_reply:
-            self.emit("reply_complete")
+            self.completed_reply = "".join(self.reply_parts).strip()
+            if self.completed_reply:
+                self.emit("reply_complete")
+        await self.run_tools(calls, answered, send)
+
+    async def run_tools(self, calls, answered, send):
+        """Run a finished reply's tool calls. The lock keeps a new turn from starting before their results."""
+        if not calls:
+            return
+        async with self.turn_lock:
+            if self.suppressed:
+                # The user has moved on, perhaps to say no, so record that these did not happen
+                self.emit("memory", TOOLS_SKIPPED)
+                for call in calls:
+                    await self.send_tool_result(call, {
+                        "ok": False, "result": f"{TOOLS_SKIPPED} If the user still wants this, call the tool again.",
+                    }, send)
+                return
+            self.reply_deadline = time.monotonic() + REPLY_TIMEOUT
+            store = self.config["memory"]
+            respond = not answered
+            all_worked = True
+            notices = []
+
+            def run_tool(call):
+                worked, notice, result = run_memory_tool(store, call.get("name"), call.get("arguments"))
+                LOG.info("Memory tool %s", "finished" if worked else "refused")
+                if notice:  # Shown from here, so it appears even if the call stops during the write
+                    notices.append(notice)
+                    self.config["memory_notice"] = "\n".join(notices)
+                    self.emit("memory", self.config["memory_notice"])
+                return worked, result
+
+            for call in calls:
+                worked, result = await self.in_memory_order(run_tool, call)
+                all_worked = all_worked and worked
+                respond = respond or not worked
+                await self.send_tool_result(call, result, send)
+            memory, notice = await self.in_memory_order(describe_memory, store)
+            if notice and all_worked:
+                self.emit("memory", "\n".join([*notices, notice]))
+            instructions = f"{INSTRUCTIONS}\n\n{memory}"
+            if instructions != self.instructions:
+                self.instructions = instructions
+                await send("session.update", session={"type": "realtime", "instructions": instructions})
+            self.reply_deadline = None
+            self.follow_up = respond and not self.suppressed
+
+    async def send_tool_result(self, call, result, send):
+        await send("conversation.item.create", item={
+            "type": "function_call_output", "call_id": call["call_id"],
+            "output": json.dumps(result),
+        })
+
+    async def send_follow_up(self, send):
+        """Ask for the reply to a tool result once nobody is speaking, so it cuts nothing off."""
+        if (not self.follow_up or self.pending_turns or self.listening or self.response_id
+                or self.playback.pending(self.playback.generation)
+                or (self.synthesis is not None and not self.synthesis.done())):
+            return
+        self.follow_up = False
+        self.tool_rounds += 1
+        self.emit("status", "Thinking")
+        if self.tool_rounds >= MAX_TOOL_ROUNDS:
+            await self.request_reply(send, response={"tool_choice": "none"})
+        else:
+            await self.request_reply(send)
 
     async def speak(self, text, voice, generation, user_stopped):
         from websockets.asyncio.client import connect

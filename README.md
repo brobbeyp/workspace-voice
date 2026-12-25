@@ -34,8 +34,9 @@ Set these environment variables in your system:
 ```batch
 set OPENAI_API_KEY=your_openai_api_key_here
 set ELEVEN_LABS_API_KEY=your_elevenlabs_api_key_here
-set VOICE_ID=21m00Tcm4TlvDq8ikWAM  # Optional, default is nCS9KsZnxxk2JLwnb4tJ
 ```
+
+The voice ID is not read from the environment. Set it in the app under Settings, then click Save settings. The default is `nCS9KsZnxxk2JLwnb4tJ`.
 
 ### Alternative: Encrypted Settings File
 If environment variables are not set, the system will fall back to encrypted settings stored in:

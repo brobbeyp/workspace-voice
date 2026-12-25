@@ -34,7 +34,8 @@ class App:
         # Load API keys from environment variables first, then fall back to saved settings
         self.saved["openai_key"] = os.getenv("OPENAI_API_KEY", self.saved.get("openai_key", ""))
         self.saved["eleven_key"] = os.getenv("ELEVEN_LABS_API_KEY", self.saved.get("eleven_key", ""))
-        self.saved["voice"] = os.getenv("VOICE_ID", self.saved.get("voice", "nCS9KsZnxxk2JLwnb4tJ"))
+        # The voice comes from Settings only, so a saved choice survives restarts
+        self.saved["voice"] = self.saved.get("voice") or "nCS9KsZnxxk2JLwnb4tJ"
         self.voice_id = self.saved["voice"]
         self.voice = tk.StringVar(value=self.voice_id)
         self.openai_key = tk.StringVar(value=self.saved["openai_key"])

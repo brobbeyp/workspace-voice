@@ -36,7 +36,11 @@ set OPENAI_API_KEY=your_openai_api_key_here
 set ELEVEN_LABS_API_KEY=your_elevenlabs_api_key_here
 ```
 
-The voice ID is not read from the environment. Set it in the app under Settings, then click Save settings. The default is `nCS9KsZnxxk2JLwnb4tJ`.
+The voice is not read from the environment. Choose it from the Voice list on the Call tab: it is saved right away and applies from the next reply, even during a call. The list needs an ElevenLabs key with the Voices (Read) permission. Click Refresh after changing the voices in your account.
+
+If the list is unavailable, or a voice is not in it, paste its ID under Settings and click Save settings. The default is `nCS9KsZnxxk2JLwnb4tJ`.
+
+The Call tab also shows the conversation model, speech model, microphone and speakers in use. Change the devices under Settings; they apply to the next call. To use another conversation model, set `WORKSPACE_VOICE_OPENAI_MODEL` before opening the app.
 
 ### Alternative: Encrypted Settings File
 If environment variables are not set, the system will fall back to encrypted settings stored in:

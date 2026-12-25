@@ -1,24 +1,22 @@
 """Native Windows UI for Workspace Voice."""
 
 import asyncio
+from collections import Counter
 import os
 import queue
 import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
-from uuid import uuid4
 
 from diagnostics import (LOG, LOG_PATH, configure_logging, failure_details,
                          install_hooks, log_exception)
-from settings import APP_DATA, load_settings, save_settings
-from voice import ConversationDisconnected, VoiceSession, session_error
-
-
-MEMORY = APP_DATA / "memory.txt"
+from settings import load_settings, save_settings
+from voice import (SPEECH_MODEL, ConversationDisconnected, VoiceListError, VoiceSession,
+                   conversation_model, device_label, list_voices, session_error)
 
 
 class App:
-    def __init__(self, root, devices, host_apis):
+    def __init__(self, root, devices, host_apis, default_devices=None):
         self.root = root
         self.worker = None
         self.events = queue.SimpleQueue()
@@ -40,13 +38,23 @@ class App:
         self.voice = tk.StringVar(value=self.voice_id)
         self.openai_key = tk.StringVar(value=self.saved["openai_key"])
         self.eleven_key = tk.StringVar(value=self.saved["eleven_key"])
-        self.tutor = tk.BooleanVar()
-        self.include_memory = tk.BooleanVar()
+        self.voices = None  # Voice ID to name, once ElevenLabs has listed them
+        self.voice_options = {}  # Dropdown label to voice ID, as last opened
+        self.voice_request = 0
+        self.voice_choice = tk.StringVar()
+        self.voice_note = tk.StringVar()
+        self.default_devices = default_devices or {}
+        self.live_devices = {}  # What the current call is really using
+        self.model = tk.StringVar(value=conversation_model())
+        self.speech_model = tk.StringVar(value=SPEECH_MODEL)
+        self.mic_name = tk.StringVar()
+        self.speaker_name = tk.StringVar()
+        self.spoken_voice_id = None
         self.spoken_voice = tk.StringVar(value="No audio played yet")
         self.mic_status = tk.StringVar(value="Mic idle")
         self.speaker_status = tk.StringVar(value="Speaker idle")
         root.title("Workspace Voice")
-        root.minsize(570, 470)
+        root.minsize(660, 430)  # "Mic disconnected · retrying" needs 632 at 100% scaling
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.tabs = ttk.Notebook(root)
         self.tabs.pack(fill="both", expand=True)
@@ -55,7 +63,7 @@ class App:
         self.tabs.add(panel, text="Call")
         self.tabs.add(settings_panel, text="Settings")
         panel.columnconfigure(1, weight=1)
-        panel.rowconfigure(8, weight=1)
+        panel.rowconfigure(7, weight=1)
         settings_panel.columnconfigure(1, weight=1)
         self.settings_status = tk.StringVar()
         self.entry(settings_panel, 0, "OpenAI API key", self.openai_key, show="•")
@@ -71,28 +79,34 @@ class App:
             row=5, column=0, sticky="w", pady=(12, 0))
         ttk.Label(settings_panel, textvariable=self.settings_status, wraplength=510).grid(
             row=6, column=0, columnspan=2, sticky="w", pady=(7, 0))
-        ttk.Checkbutton(panel, text="Allow Tutor checkpoint lookup for this call", variable=self.tutor).grid(
-            row=5, column=0, columnspan=3, sticky="w", pady=(9, 0))
-        ttk.Checkbutton(panel, text="Include saved memory in this call", variable=self.include_memory).grid(
-            row=6, column=0, columnspan=3, sticky="w")
 
-        ttk.Label(panel, text="Reply").grid(row=7, column=0, sticky="w", pady=(9, 0))
-        ttk.Label(panel, textvariable=self.spoken_voice).grid(row=7, column=1, columnspan=2, sticky="e")
-        self.reply = tk.Text(panel, height=5, wrap="word", state="disabled")
-        self.reply.grid(row=8, column=0, columnspan=3, sticky="nsew")
-        ttk.Label(panel, text="Saved memory · editable and stored on this PC").grid(
-            row=9, column=0, columnspan=3, sticky="w", pady=(9, 0))
-        self.memory = tk.Text(panel, height=4, wrap="word")
-        self.memory.grid(row=10, column=0, columnspan=3, sticky="ew")
-        try:
-            if MEMORY.is_file():
-                self.memory.insert("1.0", MEMORY.read_text(encoding="utf-8")[:2000])
-        except (OSError, UnicodeError):
-            self.status.set("Saved memory could not be read.")
-        ttk.Button(panel, text="Save memory", command=self.save_memory).grid(row=11, column=2, sticky="e", pady=5)
+        ttk.Label(panel, text="Voice").grid(row=0, column=0, sticky="w", padx=(0, 12), pady=3)
+        self.voice_picker = ttk.Combobox(panel, textvariable=self.voice_choice, state="readonly",
+                                         postcommand=self.fill_voice_picker)
+        self.voice_picker.grid(row=0, column=1, sticky="ew")
+        self.voice_picker.bind("<<ComboboxSelected>>", self.choose_voice)
+        # Scrolling over the box would otherwise change and save the voice by accident
+        self.voice_picker.bind("<MouseWheel>", lambda event: "break")
+        self.refresh_button = ttk.Button(panel, text="Refresh", command=self.load_voices)
+        self.refresh_button.grid(row=0, column=2, sticky="e", padx=(8, 0))
+        self.voice_note_label = self.wrapped_label(panel, self.voice_note)
+        self.voice_note_label.grid(row=1, column=1, columnspan=2, sticky="ew")
+        for row, label, variable in (
+            (2, "Conversation model", self.model),
+            (3, "Speech model", self.speech_model),
+            (4, "Microphone", self.mic_name),
+            (5, "Speakers", self.speaker_name),
+        ):
+            ttk.Label(panel, text=label).grid(row=row, column=0, sticky="nw", padx=(0, 12), pady=3)
+            self.wrapped_label(panel, variable).grid(row=row, column=1, columnspan=2, sticky="ew", pady=3)
+
+        ttk.Label(panel, text="Reply").grid(row=6, column=0, sticky="w", pady=(9, 0))
+        ttk.Label(panel, textvariable=self.spoken_voice).grid(row=6, column=1, columnspan=2, sticky="e", pady=(9, 0))
+        self.reply = tk.Text(panel, height=8, wrap="word", state="disabled")
+        self.reply.grid(row=7, column=0, columnspan=3, sticky="nsew")
 
         controls = ttk.Frame(panel)
-        controls.grid(row=12, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+        controls.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(8, 0))
         self.start_button = ttk.Button(controls, text="Start", command=self.start)
         self.start_button.pack(side="left")
         self.stop_button = ttk.Button(controls, text="Stop", command=self.stop_call, state="disabled")
@@ -104,11 +118,19 @@ class App:
         self.meter = ttk.Progressbar(controls, maximum=1, length=110)
         self.meter.pack(side="right")
         ttk.Label(controls, textvariable=self.mic_status).pack(side="right", padx=5)
-        ttk.Label(panel, textvariable=self.status, wraplength=520).grid(row=13, column=0, columnspan=3, sticky="w", pady=(7, 0))
+        self.wrapped_label(panel, self.status).grid(row=9, column=0, columnspan=3, sticky="ew", pady=(7, 0))
         self.mic_button = ttk.Button(panel, text="Reconnect microphone", command=self.choose_microphone, state="disabled")
-        self.mic_button.grid(row=14, column=0, columnspan=3, sticky="w")
-        ttk.Label(panel, textvariable=self.speaker_status).grid(row=14, column=2, sticky="e")
+        self.mic_button.grid(row=10, column=0, columnspan=2, sticky="w")
+        ttk.Label(panel, textvariable=self.speaker_status).grid(row=10, column=1, columnspan=2, sticky="e")
+        self.show_devices()
+        self.load_voices()
         root.after(30, self.poll)
+
+    def wrapped_label(self, panel, variable):
+        """A label that wraps long text to its own width instead of widening the window."""
+        label = ttk.Label(panel, textvariable=variable, wraplength=380)
+        label.bind("<Configure>", lambda event: label.configure(wraplength=max(event.width, 100)))
+        return label
 
     def entry(self, panel, row, label, variable, **kwargs):
         ttk.Label(panel, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=3)
@@ -150,9 +172,17 @@ class App:
         except OSError:
             self.settings_status.set("Could not save settings securely. Your previous settings are still in use.")
             return
+        previous_key = self.eleven_key_in_use()
         self.saved = updated
         with self.voice_lock:
             self.voice_id = candidate
+        self.voice.set(candidate)
+        self.show_devices()
+        if self.eleven_key_in_use() != previous_key:
+            self.voices = None  # These belong to the previous key's account
+            self.load_voices()
+        else:
+            self.show_voice()
         self.settings_status.set("Settings saved. Voice applies to the next reply. Keys and devices apply to the next call.")
         if self.worker is None:
             self.status.set("Settings saved")
@@ -161,20 +191,107 @@ class App:
         with self.voice_lock:
             return self.voice_id
 
-    def save_memory(self):
-        text = self.memory.get("1.0", "end-1c")
-        if len(text) > 2000:
-            self.status.set("Keep saved memory under 2,000 characters.")
+    def eleven_key_in_use(self):
+        return os.getenv("ELEVEN_LABS_API_KEY", self.saved["eleven_key"])
+
+    def voice_name(self, voice):
+        return (self.voices or {}).get(voice)
+
+    def load_voices(self):
+        """List the account's voices in the background. This never changes the chosen voice."""
+        self.voice_request += 1
+        request = self.voice_request
+        key = self.eleven_key_in_use()
+        self.refresh_button.configure(state="disabled")
+        self.set_voice_note("Loading voices…")
+        self.show_voice()
+
+        def fetch():
+            try:
+                result = list_voices(key), None
+            except VoiceListError as error:
+                LOG.warning("Voice list unavailable: %s", failure_details(error.__cause__ or error))
+                result = None, str(error)
+            except Exception as error:
+                log_exception("Voice list", error)
+                result = None, "Could not list voices. Try Refresh."
+            self.events.put(("voices", (request, *result)))
+
+        threading.Thread(target=fetch, daemon=True).start()
+
+    def voices_loaded(self, request, voices, problem):
+        if request != self.voice_request:
+            return
+        self.refresh_button.configure(state="normal")
+        if problem is None:
+            self.voices = dict(voices)
+            if not voices:
+                problem = "This ElevenLabs account has no voices to list."
+        self.set_voice_note(f"{problem} Your current voice is unchanged." if problem else "")
+        self.show_voice()
+
+    def set_voice_note(self, text):
+        self.voice_note.set(text)
+        if text:
+            self.voice_note_label.grid()
+        else:
+            self.voice_note_label.grid_remove()
+
+    def latest_voice_options(self):
+        current = self.current_voice()
+        options = label_voices(self.voices or {})
+        if current not in options.values():
+            suffix = " (not in your voice list)" if self.voices else ""
+            options = {current + suffix: current, **options}
+        return options
+
+    def fill_voice_picker(self):
+        """Fill the dropdown only as it opens. Tk selects by row number, so changing the
+        values under an open list would make a click pick a different voice."""
+        self.voice_options = self.latest_voice_options()
+        self.voice_picker.configure(values=list(self.voice_options))
+
+    def show_voice(self):
+        """Match the closed dropdown and the last-audio label to the voice in use and the known names."""
+        current = self.current_voice()
+        self.voice_choice.set(next(label for label, voice in self.latest_voice_options().items() if voice == current))
+        if self.spoken_voice_id is None:
+            self.spoken_voice.set("No audio played yet")
+        else:
+            self.spoken_voice.set(f"Last audio voice: {self.voice_name(self.spoken_voice_id) or self.spoken_voice_id}")
+
+    def choose_voice(self, event=None):
+        candidate = self.voice_options[self.voice_choice.get()]
+        self.voice_picker.selection_clear()
+        if candidate == self.current_voice():
+            self.show_voice()  # The row may have been labelled before the names loaded
             return
         try:
-            MEMORY.parent.mkdir(parents=True, exist_ok=True)
-            pending = MEMORY.with_name(f"{uuid4().hex}.tmp")
-            pending.write_text(text, encoding="utf-8")
-            pending.replace(MEMORY)
-        except OSError:
-            self.status.set("Could not save your memory file.")
+            # Start from the file, not self.saved, which can hold keys that came from the environment
+            save_settings({**load_settings(), "voice": candidate})
+        except (OSError, ValueError):
+            self.set_voice_note("Could not save that voice, so the previous one is still in use.")
+            self.show_voice()
             return
-        self.status.set("Memory saved. Enable it when you start a call to include it.")
+        self.saved["voice"] = candidate
+        with self.voice_lock:
+            self.voice_id = candidate
+        self.voice.set(candidate)
+        self.set_voice_note("Voice saved. It applies from the next reply.")
+        self.show_voice()
+
+    def show_devices(self):
+        for direction, options, variable in (
+            ("input", self.inputs, self.mic_name), ("output", self.outputs, self.speaker_name),
+        ):
+            variable.set(self.live_devices.get(direction) or self.saved_device(direction, options))
+
+    def saved_device(self, direction, options):
+        identity = self.saved.get(direction)
+        if identity is None:
+            return self.default_devices.get(direction, "Windows default")
+        available = any(index is not None and known == identity for index, known in options.values())
+        return identity[0] if available else f"{identity[0]} (unavailable)"
 
     def start(self):
         if self.worker is not None:
@@ -183,20 +300,18 @@ class App:
             self.settings_status.set("Enter both API keys and click Save settings.")
             self.tabs.select(self.settings_tab)
             return
-        try:
-            memory = MEMORY.read_text(encoding="utf-8")[:2000] if self.include_memory.get() and MEMORY.is_file() else ""
-        except (OSError, UnicodeError):
-            self.status.set("Could not load saved memory. Uncheck memory or save it again.")
-            return
         config = dict(
             openai_key=os.getenv("OPENAI_API_KEY", self.saved["openai_key"]), 
-            eleven_key=os.getenv("ELEVEN_LABS_API_KEY", self.saved["eleven_key"]),
-            model=os.getenv("WORKSPACE_VOICE_OPENAI_MODEL", "gpt-realtime-2.1"),
+            eleven_key=self.eleven_key_in_use(),
+            model=conversation_model(),
             input=next((index for index, identity in self.inputs.values() if identity == self.saved.get("input")), None),
             output=next((index for index, identity in self.outputs.values() if identity == self.saved.get("output")), None),
             input_identity=self.saved.get("input"), output_identity=self.saved.get("output"),
-            memory=memory, tutor=self.tutor.get(),
         )
+        self.model.set(config["model"])
+        # Settings saved from here on apply to the next call, so hold what this one uses
+        self.live_devices = {"input": self.mic_name.get(), "output": self.speaker_name.get()}
+        self.spoken_voice_id = None
         self.spoken_voice.set("No audio played yet")
         self.stop.clear()
         self.commands = queue.SimpleQueue()
@@ -340,7 +455,14 @@ class App:
             elif name == "reply_complete":
                 self.replay_button.configure(state="normal")
             elif name == "spoken_voice":
-                self.spoken_voice.set(f"Last audio voice ID: {value}")
+                self.spoken_voice_id = value
+                self.show_voice()
+            elif name == "voices":
+                self.voices_loaded(*value)
+            elif name == "device":
+                direction, label = value
+                self.live_devices[direction] = label
+                self.show_devices()
             elif name == "meter":
                 self.meter["value"] = value
             elif name in ("reply_start", "text"):
@@ -354,6 +476,8 @@ class App:
                 self.reply.configure(state="disabled")
             elif name == "ended":
                 self.worker = None
+                self.live_devices = {}
+                self.show_devices()
                 self.start_button.configure(state="normal")
                 self.stop_button.configure(state="disabled")
                 self.cut_button.configure(state="disabled")
@@ -373,6 +497,16 @@ class App:
             self.root.after(50, self.close)
         else:
             self.root.destroy()
+
+
+def label_voices(voices):
+    """Map a unique dropdown label to each voice ID, adding part of the ID where names repeat."""
+    names = Counter(name.casefold() for name in voices.values())
+    options = {}
+    for voice, name in voices.items():
+        label = name if names[name.casefold()] == 1 else f"{name} · {voice[:6]}"
+        options[label if label not in options else f"{name} · {voice}"] = voice
+    return options
 
 
 def should_reconnect(error):
@@ -404,7 +538,8 @@ def main():
         return
     try:
         devices = sd.query_devices()
-        app = App(root, devices, sd.query_hostapis())
+        defaults = {direction: device_label(sd, None, None, direction) for direction in ("input", "output")}
+        app = App(root, devices, sd.query_hostapis(), defaults)
         if not logging_available:
             app.settings_status.set("Could not write the local diagnostic log.")
     except sd.PortAudioError:

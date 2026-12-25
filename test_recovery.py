@@ -1,15 +1,24 @@
 """Offline recovery checks. Run with python -B -m unittest test_recovery."""
 
 import asyncio
+import io
 import json
+import os
+from pathlib import Path
 import queue
+import tempfile
 import threading
+import tkinter as tk
 import unittest
+import urllib.error
+from urllib.parse import parse_qs, urlsplit
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from app import App
-from voice import ConversationDisconnected, VoiceSession, resolve_device
+import settings
+from app import App, label_voices
+from voice import (INSTRUCTIONS, SPEECH_MODEL, ConversationDisconnected, VoiceListError, VoiceSession,
+                   conversation_model, device_label, list_voices, resolve_device)
 
 
 class RecoveryTests(unittest.IsolatedAsyncioTestCase):
@@ -26,7 +35,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.session.reply_parts = ["Complete ", "reply."]
         self.session.text = asyncio.Queue()
         self.session.playback.cut()
-        await self.session.finish_response({"id": "reply", "status": "completed"}, AsyncMock())
+        self.session.finish_response({"id": "reply", "status": "completed"})
         self.assertEqual(self.events.get_nowait(), ("reply_complete", None))
 
         async def speak(text, voice, generation, user_stopped):
@@ -45,8 +54,10 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         task = asyncio.create_task(self.session.controls(send, fake_audio(fail_default=True), None))
         try:
             await asyncio.sleep(0.05)
-            self.assertEqual(self.events.get_nowait(), ("microphone", False))
-            self.assertEqual(self.events.get_nowait(), ("microphone", None))
+            self.assertEqual([self.events.get_nowait() for _ in range(4)], [
+                ("device", ("input", "Windows default (Default mic)")), ("microphone", False),
+                ("device", ("input", "Mic 4")), ("microphone", None),
+            ])
             self.assertEqual(self.session.config["input"], 4)
             send.assert_awaited_once_with("input_audio_buffer.clear")
         finally:
@@ -63,8 +74,10 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                 task = asyncio.create_task(self.session.controls(AsyncMock(), adapter, None))
                 try:
                     await asyncio.sleep(0.05)
-                    self.assertEqual([self.events.get_nowait() for _ in range(3)], [
-                        ("microphone", None), ("microphone", False), ("microphone", None),
+                    self.assertEqual([self.events.get_nowait() for _ in range(5)], [
+                        ("device", ("input", "Windows default (Default mic)")), ("microphone", None),
+                        ("microphone", False),
+                        ("device", ("input", "Windows default (Default mic)")), ("microphone", None),
                     ])
                     self.assertEqual(open_stream.call_count, 2)
                     self.session.capture(b"\x00\x00")
@@ -150,10 +163,12 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             task = asyncio.create_task(self.session.monitor_output(adapter, lambda *args: None))
             try:
                 async with asyncio.timeout(1):
-                    while self.events.qsize() < 2:
+                    while self.events.qsize() < 4:
                         await asyncio.sleep(0.01)
-                self.assertEqual(self.events.get_nowait(), ("speaker", False))
-                self.assertEqual(self.events.get_nowait(), ("speaker", True))
+                device = ("device", ("output", "Windows default (Default mic)"))
+                self.assertEqual([self.events.get_nowait() for _ in range(4)], [
+                    device, ("speaker", False), device, ("speaker", True),
+                ])
             finally:
                 self.stop.set()
                 await task
@@ -162,7 +177,8 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         opened = []
         closed = []
         sent = []
-        self.session.config.update(output=None, model="test", openai_key="fake", memory="", tutor=False)
+        payloads = []
+        self.session.config.update(output=None, model="test", openai_key="fake")
 
         def stream(name, callback, **options):
             opened.append(name)
@@ -197,6 +213,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
 
             async def send(self, payload):
                 sent.append(json.loads(payload)["type"])
+                payloads.append(json.loads(payload))
 
         with (
             patch("sounddevice.RawInputStream", side_effect=lambda **options: stream("input", **options)),
@@ -210,6 +227,10 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                         await asyncio.sleep(0.01)
                 self.assertIn("session.update", sent)
                 self.assertIn("response.create", sent)
+                session = next(item["session"] for item in payloads if item["type"] == "session.update")
+                self.assertNotIn("tools", session)
+                self.assertEqual(session["instructions"], INSTRUCTIONS)
+                self.assertNotRegex(json.dumps(session).casefold(), "tutor|memory")
             finally:
                 self.stop.set()
                 await asyncio.wait_for(task, 1)
@@ -225,7 +246,10 @@ def fake_audio(fail_default=False):
             raise PortAudioError()
         return SimpleNamespace(start=lambda: None, close=lambda: None, active=True)
 
-    return SimpleNamespace(RawInputStream=open_stream, PortAudioError=PortAudioError)
+    def query_devices(index, kind):
+        return {"name": "Default mic" if index is None else f"Mic {index}"}
+
+    return SimpleNamespace(RawInputStream=open_stream, PortAudioError=PortAudioError, query_devices=query_devices)
 
 
 class ReconnectTests(unittest.TestCase):
@@ -263,3 +287,313 @@ class ReconnectTests(unittest.TestCase):
         self.assertEqual(app.events.get_nowait(), ("reconnecting", None))
         self.assertEqual(app.events.get_nowait()[0], "status")
         self.assertEqual(app.events.get_nowait(), ("ended", None))
+
+
+def pages(*replies):
+    """Fake urlopen that answers each request in turn and records them."""
+    requests = []
+    remaining = iter(replies)
+
+    def open_url(request, timeout):
+        requests.append(request)
+        reply = next(remaining)
+        if isinstance(reply, Exception):
+            raise reply
+        return io.BytesIO(reply if isinstance(reply, bytes) else json.dumps(reply).encode())
+
+    return open_url, requests
+
+
+def refusal(code, body=b""):
+    return urllib.error.HTTPError("https://example.invalid", code, "refused", {}, io.BytesIO(body))
+
+
+class VoiceListTests(unittest.TestCase):
+    def test_every_page_is_read_and_repeats_are_dropped(self):
+        open_url, requests = pages(
+            {"voices": [{"voice_id": "b", "name": "zoe"}, {"voice_id": "a", "name": "Adam"}],
+             "has_more": True, "next_page_token": "next"},
+            {"voices": [{"voice_id": "a", "name": "Adam"}, {"voice_id": "c", "name": None}],
+             "has_more": False, "next_page_token": None},
+        )
+        self.assertEqual(list_voices("fake-key", open_url), [("a", "Adam"), ("c", "c"), ("b", "zoe")])
+        queries = [parse_qs(urlsplit(request.full_url).query) for request in requests]
+        self.assertNotIn("next_page_token", queries[0])
+        self.assertEqual(queries[1]["next_page_token"], ["next"])
+        for request in requests:
+            self.assertEqual(request.unredirected_hdrs, {"Xi-api-key": "fake-key"})
+            self.assertNotIn("fake-key", request.full_url)
+
+    def test_paging_that_does_not_advance_stops_with_an_error(self):
+        page = {"voices": [], "has_more": True, "next_page_token": "same"}
+        open_url, requests = pages(page, page, page)
+        with self.assertRaises(VoiceListError):
+            list_voices("fake-key", open_url)
+        self.assertEqual(len(requests), 2)
+
+    def test_empty_account_is_an_empty_list(self):
+        self.assertEqual(list_voices("k", pages({"voices": [], "has_more": False})[0]), [])
+
+    def test_failures_become_short_messages(self):
+        missing = json.dumps({"detail": {"status": "missing_permissions"}}).encode()
+        for failure, expected in (
+            (refusal(401, missing), "needs the Voices"),
+            (refusal(401), "did not accept the key"),
+            (refusal(500, b"not json"), "HTTP 500"),
+            (TimeoutError(), "too long"),
+            (urllib.error.URLError(TimeoutError()), "too long"),
+            (urllib.error.URLError(OSError()), "Could not reach"),
+            (b"not json", "could not read"),
+            ([], "could not read"),
+        ):
+            with self.subTest(failure=failure), self.assertRaisesRegex(VoiceListError, expected):
+                list_voices("fake-key", pages(failure)[0])
+
+    def test_missing_or_malformed_key_sends_nothing(self):
+        for key in ("", "bad\nkey", "\u2022\u2022"):
+            open_url, requests = pages()
+            with self.subTest(key=key), self.assertRaises(VoiceListError):
+                list_voices(key, open_url)
+            self.assertEqual(requests, [])
+
+    def test_repeated_names_get_distinct_labels(self):
+        self.assertEqual(label_voices({"abcdefgh": "Sam", "zyxwvuts": "sam", "one": "Ann"}), {
+            "Sam \u00b7 abcdef": "abcdefgh", "sam \u00b7 zyxwvu": "zyxwvuts", "Ann": "one",
+        })
+
+
+class CallTabTests(unittest.TestCase):
+    """The real window with a temporary settings file, faked devices and no network."""
+
+    SAVED = {"openai_key": "disk-openai", "eleven_key": "disk-eleven", "voice": "one",
+             "input": ["USB mic", "MME"], "output": None}
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "settings.dat"
+        settings.save_settings(self.SAVED, self.path)
+        self.lister = lambda key: [("one", "Ann"), ("two", "Bob")]
+        self.keys = []
+
+        def lister(key):
+            self.keys.append(key)
+            return self.lister(key)
+
+        for change in (
+            patch("app.load_settings", lambda: settings.load_settings(self.path)),
+            patch("app.save_settings", lambda values: settings.save_settings(values, self.path)),
+            patch("app.list_voices", lister),
+            patch.dict(os.environ),
+        ):
+            change.start()
+            self.addCleanup(change.stop)
+        for name in ("OPENAI_API_KEY", "ELEVEN_LABS_API_KEY", "WORKSPACE_VOICE_OPENAI_MODEL"):
+            os.environ.pop(name, None)
+
+    def open_app(self, wait=True):
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        devices = [{"name": "USB mic", "hostapi": 0, "max_input_channels": 1, "max_output_channels": 0}]
+        app = App(root, devices, [{"name": "MME"}], {"output": "Windows default (Headset)"})
+        if wait:
+            self.deliver(app)
+        return app
+
+    def deliver(self, app):
+        """Wait for the background list and hand it to the window."""
+        event = app.events.get(timeout=2)
+        self.assertEqual(event[0], "voices")
+        app.events.put(event)
+        app.poll()
+
+    def pick(self, app, label):
+        app.fill_voice_picker()
+        app.voice_choice.set(label)
+        app.choose_voice()
+
+    def on_disk(self):
+        return settings.load_settings(self.path)
+
+    def test_window_shows_what_is_in_use(self):
+        app = self.open_app()
+        self.assertEqual(app.voice_choice.get(), "Ann")
+        app.fill_voice_picker()
+        self.assertEqual(app.voice_picker["values"], ("Ann", "Bob"))
+        self.assertEqual(app.model.get(), conversation_model())
+        self.assertEqual(app.speech_model.get(), SPEECH_MODEL)
+        self.assertEqual(app.mic_name.get(), "USB mic")
+        self.assertEqual(app.speaker_name.get(), "Windows default (Headset)")
+        self.assertEqual(self.keys, ["disk-eleven"])
+        self.assertEqual(self.on_disk(), self.SAVED)
+
+    def test_picking_a_voice_saves_only_the_voice(self):
+        os.environ.update(OPENAI_API_KEY="env-openai", ELEVEN_LABS_API_KEY="env-eleven")
+        app = self.open_app()
+        app.openai_key.set("half-edited")
+        app.eleven_key.set("half-edited")
+        app.output.set("Windows default")
+        app.input.set("Windows default")
+        self.pick(app, "Bob")
+        self.assertEqual(self.on_disk(), {**self.SAVED, "voice": "two"})
+        self.assertEqual(app.current_voice(), "two")
+        self.assertEqual(app.voice.get(), "two")
+        self.assertEqual(self.keys, ["env-eleven"])
+        self.assertEqual(self.open_app().voice_choice.get(), "Bob")
+
+    def test_environment_keys_are_not_written_when_nothing_was_saved(self):
+        self.path.unlink()
+        os.environ.update(OPENAI_API_KEY="env-openai", ELEVEN_LABS_API_KEY="env-eleven")
+        self.pick(self.open_app(), "Bob")
+        self.assertEqual(self.on_disk(), {"voice": "two"})
+
+    def test_failed_save_keeps_the_previous_voice(self):
+        app = self.open_app()
+        with patch("app.save_settings", side_effect=OSError):
+            self.pick(app, "Bob")
+        self.assertEqual((app.current_voice(), app.voice_choice.get(), app.voice.get()), ("one", "Ann", "one"))
+        self.assertIn("Could not save", app.voice_note.get())
+
+    def test_unreadable_settings_are_not_overwritten(self):
+        app = self.open_app()
+        self.path.write_bytes(b"damaged")
+        self.pick(app, "Bob")
+        self.assertEqual(self.path.read_bytes(), b"damaged")
+        self.assertEqual(app.current_voice(), "one")
+
+    def test_saved_voice_missing_from_list_stays_in_use(self):
+        self.lister = lambda key: [("two", "Bob")]
+        app = self.open_app()
+        self.assertEqual(app.voice_choice.get(), "one (not in your voice list)")
+        self.assertEqual(app.current_voice(), "one")
+        self.assertEqual(self.on_disk(), self.SAVED)
+
+    def test_list_failure_and_empty_list_keep_the_voice(self):
+        def fail(key):
+            raise VoiceListError("Offline.")
+
+        for lister, expected in ((fail, "Offline."), (lambda key: [], "no voices")):
+            with self.subTest(expected=expected):
+                self.lister = lister
+                app = self.open_app()
+                self.assertIn(expected, app.voice_note.get())
+                self.assertEqual((app.current_voice(), app.voice_choice.get()), ("one", "one"))
+                self.assertEqual(str(app.refresh_button["state"]), "normal")
+                self.assertEqual(self.on_disk(), self.SAVED)
+
+    def test_outdated_list_is_ignored(self):
+        app = self.open_app()
+        app.voices_loaded(app.voice_request - 1, [("old", "Old")], None)
+        self.assertEqual(app.voices, {"one": "Ann", "two": "Bob"})
+
+    def test_settings_field_updates_dropdown_and_only_a_new_key_reloads(self):
+        app = self.open_app()
+        app.voice.set("two")
+        app.apply_settings()
+        self.assertEqual(app.voice_choice.get(), "Bob")
+        self.assertEqual(self.keys, ["disk-eleven"])
+        app.eleven_key.set("new-key")
+        app.apply_settings()
+        self.deliver(app)
+        self.assertEqual(self.keys, ["disk-eleven", "new-key"])
+
+    def test_call_shows_live_devices_until_it_ends(self):
+        app = self.open_app()
+        with patch("app.threading.Thread"):
+            app.start()
+        app.input.set("Windows default")
+        app.apply_settings()
+        self.assertEqual(app.mic_name.get(), "USB mic")
+        app.events.put(("device", ("input", "Other mic")))
+        app.events.put(("spoken_voice", "two"))
+        app.poll()
+        self.assertEqual(app.mic_name.get(), "Other mic")
+        self.assertEqual(app.spoken_voice.get(), "Last audio voice: Bob")
+        app.events.put(("ended", None))
+        app.poll()
+        self.assertEqual(app.mic_name.get(), "Windows default")
+
+    def test_click_on_list_opened_before_voices_load(self):
+        self.check_open_dropdown(refresh=False, action="click")
+
+    def test_return_on_list_opened_before_voices_load(self):
+        self.check_open_dropdown(refresh=False, action="Return")
+
+    def test_tab_on_list_opened_before_voices_load(self):
+        self.check_open_dropdown(refresh=False, action="Tab")
+
+    def test_click_on_list_opened_before_refresh_finishes(self):
+        self.check_open_dropdown(refresh=True, action="click")
+
+    def test_return_on_list_opened_before_refresh_finishes(self):
+        self.check_open_dropdown(refresh=True, action="Return")
+
+    def test_tab_on_list_opened_before_refresh_finishes(self):
+        self.check_open_dropdown(refresh=True, action="Tab")
+
+    def check_open_dropdown(self, refresh, action):
+        """Real Tk events on an open dropdown must select the row that was shown, not its new position."""
+        full = [("two", "Bob"), ("one", "Sam"), ("three", "Zoe")]
+        added = [("new", "Aaron"), *full]
+        arrive = threading.Event()
+        self.addCleanup(arrive.set)
+
+        def held_back(key):
+            arrive.wait(5)
+            return added if refresh else full
+
+        self.lister = (lambda key: full) if refresh else held_back
+        app = self.open_app(wait=refresh)
+        if refresh:
+            self.lister = held_back
+            app.load_voices()
+        root = app.root
+        root.geometry("+6000+6000")
+        root.deiconify()
+        root.update()
+        popup = root.tk.eval(f"ttk::combobox::PopdownWindow {app.voice_picker}")
+        rows = popup + ".f.l"
+        root.tk.eval(f"ttk::combobox::Post {app.voice_picker}")
+        root.update()
+        shown = root.tk.eval(f"{rows} get 0")
+        self.assertEqual(shown, "Bob" if refresh else "one")
+        arrive.set()
+        self.deliver(app)
+        self.assertEqual(len(app.voices), 4 if refresh else 3)
+        self.assertEqual(root.tk.eval(f"{rows} get 0"), shown)
+        selections = []
+        app.voice_picker.bind("<<ComboboxSelected>>", selections.append, add="+")
+        if action == "click":
+            x, y, *_ = map(int, root.tk.eval(f"{rows} bbox 0").split())
+            for event in ("<Motion>", "<ButtonPress-1>", "<ButtonRelease-1>"):
+                root.tk.eval(f"event generate {rows} {event} -x {x + 3} -y {y + 3}")
+        else:
+            root.tk.eval(f"focus -force {rows}")
+            root.update_idletasks()
+            if refresh:
+                root.tk.eval(f"event generate {rows} <Up>")
+            root.tk.eval(f"event generate {rows} <{action}>")
+        root.update()
+        self.assertEqual(len(selections), 1)
+        expected = "two" if refresh else "one"
+        self.assertEqual((app.current_voice(), self.on_disk()["voice"]), (expected, expected))
+        self.assertEqual(app.voice_choice.get(), "Bob" if refresh else "Sam")
+        # Opening it again offers the up-to-date list
+        root.tk.eval(f"ttk::combobox::Post {app.voice_picker}")
+        self.assertEqual(root.tk.eval(f"{rows} size"), "4" if refresh else "3")
+        root.tk.eval(f"ttk::combobox::Unpost {app.voice_picker}")
+
+    def test_unavailable_device_is_marked_until_it_returns(self):
+        devices = []
+        adapter = fake_audio()
+        adapter.query_hostapis = lambda: [{"name": "MME"}]
+        adapter.query_devices = lambda: devices
+        self.assertEqual(device_label(adapter, None, ["USB mic", "MME"], "input"), "USB mic (unavailable)")
+        devices.append({"name": "USB mic", "hostapi": 0, "max_input_channels": 1})
+        self.assertEqual(device_label(adapter, None, ["USB mic", "MME"], "input"), "USB mic")
+
+    def test_device_label_survives_having_no_default_device(self):
+        adapter = fake_audio()
+        with patch.object(adapter, "query_devices", side_effect=adapter.PortAudioError):
+            self.assertEqual(device_label(adapter, None, None, "input"), "Windows default")

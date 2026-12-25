@@ -23,8 +23,11 @@ SECRET = re.compile(
     r"\b(?:sk|sess|ghp|xox[a-z])[-_][\w-]{12,}|\bgithub_pat_\w{10,}|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bAIza[\w-]{30,}"
     r"|\b\d{3}-\d{2}-\d{4}\b"
     r"|(?i:\bpin\b(?: (?:number|code))?(?: (?:for|to|on|at) [^.]{1,40}?)?(?: is| was|:| =) ?\d(?: ?\d){2,}\b)"
-    r"|(?i:\b(?:password|passcode|passphrase)(?: (?:for|to|on|at) [^.]{1,40}?)?(?: is| was|:| =) ?"
-    r"(?:\S*\d\S*|\S+$))")
+    r"|(?i:\b(?:door|gate|garage|alarm|access|entry) code(?: (?:for|to|on|at) [^.]{1,40}?)?(?: is|:| =) ?"
+    r"\d(?: ?\d){2,})"
+    r"|(?i:\bpass(?: is|:| =) ?(?=\S*[a-z])(?=\S*\d)\S{6,})"
+    r"|(?i:\b(?:password|passcode|passphrase)(?: (?:for|to|on|at) [^.]{1,40}?)?)"
+    r"(?:(?i:(?: is| was|:| =) ?\S*\d)|(?i:(?: is|:| =) ?)(?:[A-Z\"\u201c]|\S+$))")
 CARD = re.compile(r"(?<![\d+])(?<!\d[ .-])[2-6](?:[ .-]?\d){12,18}(?!\d)")
 IBAN = re.compile(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]){11,30}\b", re.IGNORECASE | re.ASCII)
 
@@ -59,10 +62,13 @@ MEMORY_INSTRUCTIONS = (
     "If what the user says now conflicts with it, believe what they say now and update the entry. "
     "Never say a reference aloud.\n"
     "Saving on your own: when the user mentions a lasting goal, preference, decision, important person or "
-    "ongoing project that is not in the list, save it without being asked. "
+    "ongoing project that is not in the list, save it without being asked, even if it comes up in passing. "
+    "Save only the lasting part: from \"my sister Ana, a nurse, is visiting today\", save that their sister Ana is a "
+    "nurse, not the visit. "
     "Do not save small talk, passing moods, guesses, one-off details or anything already in the list.\n"
-    "Calling the tools: call them silently, with no words before or alongside the call, and speak only after the "
-    "result. If you saved on your own, then simply reply to what the user said, without mentioning memory or saving. "
+    "Calling the tools: call them first and silently. Say nothing before or alongside the call, not even that you "
+    "will note or remember something, and speak only after the result. "
+    "If you saved on your own, then simply reply to what the user said, without mentioning memory or saving. "
     "If the user asked you to remember, change or forget something, confirm in a few words. "
     "To change a fact, update its entry instead of saving a second one. "
     "If you cannot tell which memory they mean, ask.\n"

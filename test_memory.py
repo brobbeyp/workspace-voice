@@ -280,7 +280,10 @@ class StoreTests(unittest.TestCase):
                      "AWS key AKIAIOSFODNN7EXAMPLE", "Key AIzaSyA1234567890abcdefghijklmnopqrstu",
                      "Token github_pat_11ABCDEFG0abcdefghij", "IBAN DE89370400440532013000",
                      "IBAN GB82 WEST 1234 5698 7654 32 for rent", "Password is hunter2",
-                     "The wifi password for the cabin is blue42", "His password is swordfish.", "Bank PIN is 4821"):
+                     "The wifi password for the cabin is blue42", "His password is swordfish.", "Bank PIN is 4821",
+                     "The wifi password is Tulip-Harbor and the network is Lamp",
+                     'The email password is "blue tulip harbor" for now', "Wifi pass is hunter2",
+                     "The door code is 4821", "Alarm code for the shop: 99 31", "The gate access code is 7734#"):
             with self.subTest(fact=fact), self.assertRaises(MemoryProblem):
                 self.store.save(fact)
         self.assertFalse(self.path.exists())
@@ -288,7 +291,11 @@ class StoreTests(unittest.TestCase):
                      "Lived there in 2021 2022 2023 2024", "Trip is 2027-03-04 to 2027-03-09",
                      "Saving $1,250,000.00 by 2040", "The user wants to start using a password manager",
                      "The user's password is too weak to keep", "The bowling pin is 15 inches tall",
-                     "Flight BA2490 on 12.03.2027 at 10.45"):
+                     "Flight BA2490 on 12.03.2027 at 10.45",
+                     "The user forgot the password for the old laptop and it was reset",
+                     "The email password was changed", "Her bus pass is 40 dollars", "The mountain pass is closed",
+                     "The area code is 518", "The dress code is casual", "The door code is changed every 3 months",
+                     "The alarm code was changed in 2024", "The user learned to code at 14"):
             with self.subTest(fact=fact):
                 self.store.save(fact)
 
@@ -318,6 +325,27 @@ def call(name="save_memory", call_id="c1", **arguments):
 
 
 INTERIM = {"type": "message", "phase": "commentary"}
+ACTIVE = "conversation_already_has_active_response"
+
+
+def started(name="r1"):
+    return json.dumps({"type": "response.created", "response": {"id": name}})
+
+
+def finished(*output, name="r1", status="completed"):
+    return json.dumps({"type": "response.done", "response": {"id": name, "status": status, "output": output}})
+
+
+def words(text, name="r1", item="m1", phase=None):
+    """One message as the API streams it: the item, with any phase, comes before its text."""
+    message = {"id": item, "type": "message", **({"phase": phase} if phase else {})}
+    return [json.dumps({"type": "response.output_item.added", "response_id": name, "item": message}),
+            json.dumps({"type": "response.output_text.delta", "response_id": name, "item_id": item, "delta": text})]
+
+
+def refused(request, code=ACTIVE):
+    return json.dumps({"type": "error", "error": {
+        "type": "invalid_request_error", "code": code, "event_id": request}})
 
 
 class ToolTurnTests(unittest.IsolatedAsyncioTestCase):
@@ -354,6 +382,29 @@ class ToolTurnTests(unittest.IsolatedAsyncioTestCase):
     def results(self):
         return [json.loads(payload["item"]["output"]) for kind, payload in self.sent
                 if kind == "conversation.item.create"]
+
+    def requests(self):
+        return [payload["event_id"] for kind, payload in self.sent if kind == "response.create"]
+
+    def shown(self, wanted):
+        """Every value of one kind of event so far."""
+        found = []
+        while not self.events.empty():
+            name, value = self.events.get()
+            if name == wanted:
+                found.append(value)
+        return found
+
+    async def play(self, *events):
+        """Feed raw events. A callable runs at that point, such as for a user turn."""
+        async def source():
+            for event in events:
+                if callable(event):
+                    await event()
+                else:
+                    yield event
+
+        await self.feed(source())
 
     def notices(self):
         found = []
@@ -473,17 +524,159 @@ class ToolTurnTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_follow_up_waits_for_speech_then_replies_once(self):
         self.speaking.clear()
-        await self.reply(INTERIM, call(fact="Sam plays the cello."), text="One moment.")
+        await self.reply(call("forget_memory", reference="missing"), text="Sure.")
         await self.tick()
         self.assertNotIn("response.create", self.kinds())
         self.speaking.set()
         await self.tick()
-        self.assertEqual(self.spoken, ["One moment."])
-        self.assertEqual(self.kinds(), ["conversation.item.create", "session.update", "response.create"])
-        await self.reply(text="Got it.", name="r2")
+        self.assertEqual(self.kinds()[-1], "response.create")
+        await self.reply(text="I could not find that.", name="r2")
         await self.tick()
-        self.assertEqual(self.spoken, ["One moment.", "Got it."])
+        self.assertEqual(self.spoken, ["Sure.", "I could not find that."])
         self.assertEqual(self.kinds().count("response.create"), 1)
+
+    async def test_words_before_a_tool_call_are_never_spoken_shown_or_replayed(self):
+        await self.reply(text="Earlier reply.", name="r0")
+        await self.tick()
+        self.shown("text")
+        await self.play(started(), *words("I'll note that.", phase="commentary"),
+                        finished(INTERIM, call("forget_memory", reference="missing")))
+        self.assertEqual(self.session.completed_reply, "Earlier reply.")
+        await self.tick()
+        self.assertEqual(self.shown("text"), [])
+        self.assertEqual(self.spoken, ["Earlier reply."])
+        await self.play(started("r2"), *words("I could not save it.", "r2", phase="final_answer"),
+                        finished(name="r2"))
+        await self.tick()
+        self.assertEqual(self.spoken, ["Earlier reply.", "I could not save it."])
+        self.assertEqual(self.session.completed_reply, "I could not save it.")
+        self.assertEqual(len(self.requests()), 1)
+
+    async def test_answer_after_commentary_is_spoken_at_once_and_needs_no_second_reply(self):
+        final = {"type": "message", "phase": "final_answer"}
+
+        async def check():
+            await asyncio.sleep(0)
+            self.assertEqual(self.shown("text"), ["Noon."])  # Before the response ends
+            self.assertIsNotNone(self.session.synthesis)
+
+        await self.play(started(), *words("Let me think.", phase="commentary"),
+                        *words("Noon.", item="m2", phase="final_answer"), check,
+                        finished(INTERIM, final, call(fact="One")))
+        await self.tick()
+        self.assertEqual(self.spoken, ["Noon."])
+        self.assertEqual(self.requests(), [])
+
+    async def test_commentary_alone_still_gets_one_answer(self):
+        await self.play(started(), *words("Let me think.", phase="commentary"), finished(INTERIM))
+        await self.tick()
+        self.assertEqual(len(self.requests()), 1)
+        await self.play(started("r2"), *words("Noon.", "r2"), finished({"type": "message"}, name="r2"))
+        await self.tick()
+        self.assertEqual(self.spoken, ["Noon."])
+        self.assertEqual(len(self.requests()), 1)
+
+    async def test_commentary_named_only_at_the_end_still_gets_an_answer(self):
+        await self.play(started(), *words("Let me think."), finished(INTERIM))
+        await self.tick()
+        self.assertEqual(self.spoken, ["Let me think."])
+        self.assertEqual(len(self.requests()), 1)
+
+    async def test_replies_without_an_answer_are_bounded_and_end_with_a_status(self):
+        for number in range(MAX_TOOL_ROUNDS + 3):
+            name = f"r{number}"
+            await self.play(started(name), *words("Hmm.", name, phase="commentary"), finished(INTERIM, name=name))
+            await self.tick()
+        self.assertEqual(len(self.requests()), MAX_TOOL_ROUNDS)
+        self.assertIn("did not give an answer", self.shown("status")[-1])
+        self.assertIsNone(self.session.reply_deadline)
+
+    async def overtake(self):
+        """A new turn whose reply is requested while the reply it interrupted is still active."""
+        await self.play(started(), *words("A long story"))
+        await self.take_turn("What is two plus two?")
+        self.session.turn_hold = 0
+        await self.tick()
+        self.assertEqual(self.requests(), ["reply-1"])
+
+    async def test_turn_refused_while_the_old_reply_ends_is_asked_again_once(self):
+        await self.overtake()
+        await self.play(refused("reply-1"))
+        self.assertEqual(self.requests(), ["reply-1"])
+        self.assertEqual(self.shown("status")[-1], "Thinking")
+        await self.play(finished(status="cancelled"))
+        self.assertEqual(self.requests(), ["reply-1", "reply-2"])
+        self.assertIn("was interrupted", self.sent[-1][1]["response"]["instructions"])
+        await self.reply(text="Four.", name="r2")
+        await self.tick()
+        self.assertEqual(self.spoken, ["Four."])
+        self.assertEqual(len(self.requests()), 2)
+
+    async def test_turn_is_asked_again_when_the_old_reply_ended_just_before_the_refusal(self):
+        await self.overtake()
+        with patch("voice.CANCEL_TIMEOUT", 0.02):
+            await self.play(finished(status="cancelled"), refused("reply-1"))
+            await self.tick()
+        self.assertEqual(self.requests(), ["reply-1", "reply-2"])
+
+    async def test_turn_refused_every_time_gives_up_with_a_status_and_the_call_goes_on(self):
+        await self.overtake()
+        with patch("voice.CANCEL_TIMEOUT", 0), patch("voice.MAX_REFUSALS", 3, create=True):
+            for _ in range(4):
+                await self.play(refused(self.requests()[-1]))
+                await self.tick()
+            await self.tick()
+        self.assertEqual(len(self.requests()), 4)
+        self.assertIn("Please say that again", self.shown("status")[-1])
+        await self.play(finished(status="cancelled"))
+        self.assertIsNone(self.session.reply_deadline)
+        self.assertEqual(len(self.requests()), 4)
+        await self.take_turn("Two plus two?", "u2")
+        await self.reply(text="Four.", name="r2")
+        await self.tick()
+        self.assertEqual(self.spoken, ["Four."])
+
+    async def test_interrupt_drops_a_refused_turn_that_is_waiting(self):
+        await self.overtake()
+        await self.play(refused("reply-1"))
+        self.assertIsNotNone(self.session.turn_hold)
+        self.commands.put(("interrupt", None))
+        await self.tick()
+        await self.play(finished(status="cancelled"))
+        await self.tick()
+        self.assertEqual(self.requests(), ["reply-1"])
+        self.assertEqual(self.shown("status")[-1], "Ready")
+
+    async def test_interrupt_before_the_refusal_arrives_means_no_retry(self):
+        await self.overtake()
+        self.commands.put(("interrupt", None))
+        await self.tick()
+        await self.play(refused("reply-1"), finished(status="cancelled"))
+        await self.tick()
+        self.assertEqual(self.requests(), ["reply-1"])
+        self.assertEqual(self.shown("status")[-1], "Ready")
+        self.assertIsNone(self.session.reply_deadline)
+
+    async def test_new_turn_while_a_refused_one_waits_gets_one_reply(self):
+        await self.overtake()
+        await self.play(refused("reply-1"), lambda: self.take_turn("I mean three plus three", "u2"),
+                        finished(status="cancelled"))
+        await self.tick()
+        self.assertEqual(self.requests(), ["reply-1", "reply-2"])
+
+    async def test_refused_reply_does_not_end_the_call_later(self):
+        for code, status in (("rate_limit_exceeded", "limiting requests"), ("server_error", "refused the reply")):
+            with self.subTest(code=code):
+                await self.take_turn("What time is it?")
+                await self.play(refused(self.requests()[-1], code))
+                self.assertIsNone(self.session.reply_deadline)
+                self.assertIn(status, self.shown("status")[-1])
+        await self.tick()
+        self.assertEqual(len(self.requests()), 2)
+        await self.take_turn("What time is it?")
+        await self.reply(text="Noon.")
+        await self.tick()
+        self.assertEqual(self.spoken, ["Noon."])
 
     async def test_tool_only_reply_gets_an_answer_and_keeps_the_last_reply_for_replay(self):
         await self.reply(text="Earlier reply.", name="r0")
@@ -494,6 +687,8 @@ class ToolTurnTests(unittest.IsolatedAsyncioTestCase):
         await self.tick()
         self.assertEqual(self.kinds()[-1], "response.create")
         self.assertEqual(self.spoken, ["Earlier reply."])
+        self.commands.put(("interrupt", None))
+        await self.tick()
         await self.reply(name="r2")
         self.commands.put(("replay", None))
         await self.tick()
@@ -566,7 +761,8 @@ class ToolTurnTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_interrupt_button_drops_the_waiting_reply(self):
         self.speaking.clear()
-        await self.reply(INTERIM, call(fact="One"), text="One moment.")
+        await self.reply(call(fact="One"), call("forget_memory", "c2", reference="missing"), text="Sure.")
+        self.assertTrue(self.session.follow_up)
         self.commands.put(("interrupt", None))
         await self.tick()
         self.assertNotIn("response.create", self.kinds())

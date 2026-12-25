@@ -49,7 +49,7 @@ MAX_RESPONSE_SEGMENT_LENGTH = 200  # Maximum characters per segment
 
 
 class SpeechStreamError(RuntimeError):
-    """ElevenLabs rejected the stream."""
+    """ElevenLabs rejected the stream. The message is a code that is safe to display, or empty."""
 
 
 class IncompleteSpeechStream(RuntimeError):
@@ -88,6 +88,39 @@ def session_error(details):
     if hint:
         summary += " " + hint
     return summary
+
+
+def stream_error_code(event, keys):
+    """Return the codes in an ElevenLabs error event, leaving out anything that may be free text or a key."""
+    codes = []
+    name = event.get("error")
+    if (isinstance(name, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,39}", name)
+            and not re.search(r"(^|_)sk_|[0-9a-f]{16}", name) and redact(name, keys) == name):
+        codes.append(name)
+    if type(event.get("code")) is int:
+        codes.append(f"error code {event['code']}")
+    return ", ".join(codes)
+
+
+def speech_failure(error):
+    """Describe why speech failed, without server text or exception messages. Returns (rank, text), best rank 0."""
+    if isinstance(error, BaseExceptionGroup):
+        return min(map(speech_failure, error.exceptions), key=lambda failure: failure[0])
+    if isinstance(error, SpeechStreamError):
+        return (0, str(error)) if str(error) else (2, "stream error")
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    if isinstance(status, int):
+        return 1, f"HTTP {status}"
+    if hasattr(error, "rcvd"):
+        # No close frame is received when the connection just drops
+        return (1, f"close code {error.rcvd.code}") if error.rcvd else (2, "connection lost")
+    if isinstance(error, TimeoutError):  # Also an OSError, so check it first
+        return 2, "timed out"
+    if isinstance(error, IncompleteSpeechStream):
+        return 2, "stream ended early"
+    if isinstance(error, OSError):
+        return 2, "network error"
+    return 3, "unknown error"
 
 
 class VoiceListError(RuntimeError):
@@ -879,7 +912,8 @@ class VoiceSession:
             
             if generation == self.playback.generation:
                 self.playback.cut()
-                self.emit("status", "ElevenLabs speech failed. The reply is available as text.")
+                self.emit("status", f"ElevenLabs speech failed ({speech_failure(error)[1]}). "
+                                    "The reply is available as text.")
         finally:
             LOG.info("Speech finished: chars=%d audio_bytes=%d cut=%s", stats["chars"], stats["bytes"],
                      "yes" if generation != self.playback.generation else "no")
@@ -903,7 +937,7 @@ class VoiceSession:
                     LOG.warning("ElevenLabs error: %r message: %r",
                                 redact(event.get("error", ""), keys)[:200],
                                 redact(event.get("message", ""), keys)[:200])
-                    raise SpeechStreamError()
+                    raise SpeechStreamError(stream_error_code(event, keys))
                 if event.get("audio"):
                     async with asyncio.timeout(65):
                         audio = base64.b64decode(event["audio"])

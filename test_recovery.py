@@ -18,8 +18,10 @@ from unittest.mock import AsyncMock, patch
 import settings
 from app import App, label_voices
 from memory import MEMORY_TOOLS, MemoryStore
-from voice import (INSTRUCTIONS, SPEECH_MODEL, ConversationDisconnected, VoiceListError, VoiceSession,
-                   conversation_model, device_label, list_voices, resolve_device)
+from voice import (INSTRUCTIONS, SPEECH_MODEL, ConversationDisconnected, SpeechStreamError, VoiceListError,
+                   VoiceSession, conversation_model, device_label, list_voices, resolve_device)
+from websockets.asyncio.client import connect
+from websockets.asyncio.server import serve
 
 
 class RecoveryTests(unittest.IsolatedAsyncioTestCase):
@@ -242,6 +244,121 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.stop.set()
                 await asyncio.wait_for(task, 1)
         self.assertCountEqual(closed, ["input", "output"])
+
+
+class SpeechFailureTests(unittest.IsolatedAsyncioTestCase):
+    """The real speech code and websockets library against a stand-in for ElevenLabs on this computer."""
+
+    KEY = "abc123key"
+
+    def setUp(self):
+        self.events = queue.SimpleQueue()
+        self.session = VoiceSession({"eleven_key": self.KEY, "openai_key": "openai_key_1"}, self.events,
+                                    threading.Event(), queue.SimpleQueue(), lambda: "test")
+
+    async def speak(self):
+        """Speak one short reply and return the statuses shown."""
+        text = asyncio.Queue()
+        text.put_nowait("Private words.")
+        text.put_nowait(None)
+        await asyncio.wait_for(self.session.speak(text, "test", self.session.playback.generation, None), 5)
+        shown = []
+        while not self.events.empty():
+            name, value = self.events.get_nowait()
+            if name == "status":
+                shown.append(value)
+        return shown
+
+    async def speak_to(self, reply, process_request=None):
+        """Speak to a local server that calls reply(socket) once it has the whole text."""
+        async def handler(socket):
+            async for message in socket:
+                if "close_socket" in json.loads(message):
+                    await reply(socket)
+                    return
+
+        async with serve(handler, "127.0.0.1", 0, process_request=process_request) as server:
+            port = server.sockets[0].getsockname()[1]
+            with patch("websockets.asyncio.client.connect",
+                       lambda url, **options: connect(f"ws://127.0.0.1:{port}", proxy=None, **options)):
+                return await self.speak()
+
+    async def speak_failing(self, error):
+        """Speak when connecting raises this error."""
+        with patch("websockets.asyncio.client.connect") as opened:
+            opened.return_value.__aenter__ = AsyncMock(side_effect=error)
+            return await self.speak()
+
+    def failed(self, detail):
+        return [f"ElevenLabs speech failed ({detail}). The reply is available as text."]
+
+    async def test_rejected_connection_shows_http_status(self):
+        shown = await self.speak_to(None, lambda connection, request: connection.respond(401, "Private reason"))
+        self.assertEqual(shown, self.failed("HTTP 401"))
+
+    async def test_closed_socket_shows_close_code_and_cuts_playback(self):
+        async def reply(socket):
+            await socket.send(json.dumps({"audio": "AAAAAA=="}))
+            await socket.close(1008, "Private reason")
+
+        shown = await self.speak_to(reply)
+        self.assertTrue(shown[0].startswith("Speaking"))
+        self.assertEqual(shown[1:], self.failed("close code 1008"))
+        self.assertFalse(self.session.playback.buffer)
+
+    async def test_dropped_connection_has_no_close_code(self):
+        async def reply(socket):
+            socket.transport.abort()
+
+        self.assertEqual(await self.speak_to(reply), self.failed("connection lost"))
+
+    async def test_stream_that_ends_before_the_final_event(self):
+        async def reply(socket):
+            await socket.close()
+
+        self.assertEqual(await self.speak_to(reply), self.failed("stream ended early"))
+
+    async def test_error_event_shows_only_safe_codes(self):
+        for event, detail in (
+            ({"error": "quota_exceeded", "code": 1008, "message": "Private"}, "quota_exceeded, error code 1008"),
+            ({"error": "quota_exceeded"}, "quota_exceeded"),
+            ({"message": "Private", "code": 1011}, "error code 1011"),
+            ({"message": "Private", "code": "Private"}, "stream error"),
+            ({"error": "Private words.", "code": 1008}, "error code 1008"),
+            ({"error": {"private": "words"}}, "stream error"),
+            ({"error": "quota_exceeded\n"}, "stream error"),
+            ({"error": "a" * 41}, "stream error"),
+            ({"error": f"bad_{self.KEY}"}, "stream error"),
+            ({"error": "bad_openai_key_1"}, "stream error"),
+            ({"error": "sk_another_key"}, "stream error"),
+            ({"error": "bad_0123456789abcdef"}, "stream error"),
+        ):
+            async def reply(socket):
+                await socket.send(json.dumps(event))
+
+            with self.subTest(event=event):
+                self.assertEqual(await self.speak_to(reply), self.failed(detail))
+
+    async def test_failures_without_a_code_are_described(self):
+        for error, detail in (
+            (TimeoutError("Private"), "timed out"),
+            (ConnectionRefusedError("Private"), "network error"),
+            (ExceptionGroup("Private", [ValueError("Private")]), "unknown error"),
+        ):
+            with self.subTest(error=error):
+                self.assertEqual(await self.speak_failing(error), self.failed(detail))
+
+    async def test_most_useful_detail_is_found_in_nested_groups(self):
+        code = SpeechStreamError("quota_exceeded")
+        error = ExceptionGroup("Private", [ValueError("Private"), ExceptionGroup("Private", [TimeoutError(), code])])
+        self.assertEqual(await self.speak_failing(error), self.failed("quota_exceeded"))
+
+    async def test_interrupted_reply_shows_no_failure(self):
+        async def reply(socket):
+            self.session.playback.cut()
+            await socket.close(1008)
+
+        self.assertEqual(await self.speak_to(reply), [])
 
 
 def fake_audio(fail_default=False):

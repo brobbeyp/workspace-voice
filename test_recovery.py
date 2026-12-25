@@ -1,6 +1,7 @@
 """Offline recovery checks. Run with python -B -m unittest test_recovery."""
 
 import asyncio
+import base64
 import io
 import json
 import os
@@ -18,8 +19,8 @@ from unittest.mock import AsyncMock, patch
 import settings
 from app import App, label_voices
 from memory import MEMORY_TOOLS, MemoryStore
-from voice import (INSTRUCTIONS, SPEECH_MODEL, ConversationDisconnected, SpeechStreamError, VoiceListError,
-                   VoiceSession, conversation_model, device_label, list_voices, resolve_device)
+from voice import (INSTRUCTIONS, RATE, SPEECH_MODEL, ConversationDisconnected, SpeechStreamError,
+                   VoiceListError, VoiceSession, conversation_model, device_label, list_voices, resolve_device)
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 
@@ -256,11 +257,12 @@ class SpeechFailureTests(unittest.IsolatedAsyncioTestCase):
         self.session = VoiceSession({"eleven_key": self.KEY, "openai_key": "openai_key_1"}, self.events,
                                     threading.Event(), queue.SimpleQueue(), lambda: "test")
 
-    async def speak(self):
-        """Speak one short reply and return the statuses shown."""
-        text = asyncio.Queue()
-        text.put_nowait("Private words.")
-        text.put_nowait(None)
+    async def speak(self, text=None):
+        """Speak one short reply, or the text in this queue, and return the statuses shown."""
+        if text is None:
+            text = asyncio.Queue()
+            text.put_nowait("Private words.")
+            text.put_nowait(None)
         await asyncio.wait_for(self.session.speak(text, "test", self.session.playback.generation, None), 5)
         shown = []
         while not self.events.empty():
@@ -269,11 +271,11 @@ class SpeechFailureTests(unittest.IsolatedAsyncioTestCase):
                 shown.append(value)
         return shown
 
-    async def speak_to(self, reply, process_request=None):
-        """Speak to a local server that calls reply(socket) once it has the whole text."""
+    async def speak_to(self, reply, process_request=None, text=None):
+        """Speak to a local server that calls reply(socket) once it has the whole text, or the first of a text queue."""
         async def handler(socket):
             async for message in socket:
-                if "close_socket" in json.loads(message):
+                if ("close_socket" if text is None else "inputs") in json.loads(message):
                     await reply(socket)
                     return
 
@@ -281,7 +283,7 @@ class SpeechFailureTests(unittest.IsolatedAsyncioTestCase):
             port = server.sockets[0].getsockname()[1]
             with patch("websockets.asyncio.client.connect",
                        lambda url, **options: connect(f"ws://127.0.0.1:{port}", proxy=None, **options)):
-                return await self.speak()
+                return await self.speak(text)
 
     async def speak_failing(self, error):
         """Speak when connecting raises this error."""
@@ -338,6 +340,41 @@ class SpeechFailureTests(unittest.IsolatedAsyncioTestCase):
 
             with self.subTest(event=event):
                 self.assertEqual(await self.speak_to(reply), self.failed(detail))
+
+    async def test_error_event_behind_unplayed_audio_is_found_when_sending_fails(self):
+        phrase = "Private words that are long enough to send. "
+        audio = {"audio": base64.b64encode(bytes(RATE * 2 * 4)).decode()}  # 4 s, more than playback holds
+        for last, close_code, detail in (
+            ({"error": "quota_exceeded", "code": 1008}, 1008, "quota_exceeded, error code 1008"),
+            ({"error": "quota_exceeded", "code": 1008}, 1000, "quota_exceeded, error code 1008"),
+            ({"error": "Private words."}, 1008, "close code 1008"),
+            (["Private"], 1008, "close code 1008"),
+            (audio, 1008, "close code 1008"),
+        ):
+            text = asyncio.Queue()
+            text.put_nowait(phrase)
+
+            async def reply(socket):
+                for event in (audio, audio, last):
+                    await socket.send(json.dumps(event))
+                await socket.close(close_code)
+                text.put_nowait(phrase)
+
+            with self.subTest(last=str(last)[:40], close_code=close_code):
+                # Nothing plays the audio here, so waiting for it would time out
+                self.assertEqual(await self.speak_to(reply, text=text), self.failed(detail))
+                self.assertFalse(self.session.playback.buffer)
+
+    async def test_connection_dropped_during_the_opening_handshake(self):
+        async def drop(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            writer.close()
+
+        async with await asyncio.start_server(drop, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            with patch("websockets.asyncio.client.connect",
+                       lambda url, **options: connect(f"ws://127.0.0.1:{port}", proxy=None, **options)):
+                self.assertEqual(await self.speak(), self.failed("connection failed"))
 
     async def test_failures_without_a_code_are_described(self):
         for error, detail in (

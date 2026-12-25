@@ -102,8 +102,23 @@ def stream_error_code(event, keys):
     return ", ".join(codes)
 
 
+async def unread_error_code(socket, keys):
+    """Return the code of an error event still queued on a closed socket, or "". Never waits: the socket is closed."""
+    from websockets.exceptions import ConnectionClosed
+
+    try:
+        while True:
+            event = json.loads(await socket.recv())
+            if isinstance(event, dict) and (event.get("error") or event.get("message")):
+                return stream_error_code(event, keys)
+    except (ConnectionClosed, ValueError):
+        return ""
+
+
 def speech_failure(error):
     """Describe why speech failed, without server text or exception messages. Returns (rank, text), best rank 0."""
+    from websockets.exceptions import InvalidHandshake
+
     if isinstance(error, BaseExceptionGroup):
         return min(map(speech_failure, error.exceptions), key=lambda failure: failure[0])
     if isinstance(error, SpeechStreamError):
@@ -120,6 +135,8 @@ def speech_failure(error):
         return 2, "stream ended early"
     if isinstance(error, OSError):
         return 2, "network error"
+    if isinstance(error, InvalidHandshake):  # Such as a connection dropped before ElevenLabs answered
+        return 2, "connection failed"
     return 3, "unknown error"
 
 
@@ -851,13 +868,14 @@ class VoiceSession:
 
     async def speak(self, text, voice, generation, user_stopped):
         from websockets.asyncio.client import connect
-        from websockets.exceptions import WebSocketException
+        from websockets.exceptions import ConnectionClosed, WebSocketException
 
         query = urlencode({"model_id": SPEECH_MODEL, "output_format": "pcm_24000"})
         # v4 models are served by the Text to Dialogue socket, not the per-voice TTS one
         url = f"wss://api.elevenlabs.io/v1/text-to-dialogue/stream-input?{query}"
         stats = {"chars": 0, "bytes": 0}
         phase = "connect"
+        unread_code = ""
         started_at = time.monotonic()
         try:
             # Audio arrives much faster than it plays. A bounded queue stops the socket being
@@ -867,9 +885,16 @@ class VoiceSession:
                 await socket.send(json.dumps({"voices": [voice], "voice_settings": VOICE_SETTINGS,
                                               "xi_api_key": self.config["eleven_key"]}))
                 phase = "stream"
-                async with asyncio.TaskGroup() as tasks:
-                    tasks.create_task(send_speech_text(socket, text, voice, stats))
-                    tasks.create_task(self.receive_speech(socket, generation, user_stopped, voice, stats))
+                try:
+                    async with asyncio.TaskGroup() as tasks:
+                        tasks.create_task(send_speech_text(socket, text, voice, stats))
+                        tasks.create_task(self.receive_speech(socket, generation, user_stopped, voice, stats))
+                except ExceptionGroup as error:
+                    # Sending can hit the closed socket while the event that explains it is behind unplayed audio
+                    if error.subgroup(ConnectionClosed):
+                        unread_code = await unread_error_code(
+                            socket, [self.config.get("eleven_key"), self.config.get("openai_key")])
+                    raise
                 async with asyncio.timeout(65):
                     while self.playback.pending(generation):
                         await asyncio.sleep(0.02)
@@ -912,7 +937,7 @@ class VoiceSession:
             
             if generation == self.playback.generation:
                 self.playback.cut()
-                self.emit("status", f"ElevenLabs speech failed ({speech_failure(error)[1]}). "
+                self.emit("status", f"ElevenLabs speech failed ({unread_code or speech_failure(error)[1]}). "
                                     "The reply is available as text.")
         finally:
             LOG.info("Speech finished: chars=%d audio_bytes=%d cut=%s", stats["chars"], stats["bytes"],

@@ -533,6 +533,10 @@ class App:
                 self.stop_reading()
                 self.next_check = time.monotonic() + AGENT_CHECK
                 agent_voice.take_presses(None)  # Also any from before this window was ready
+            if agent is None and self.worker is not None and self.close_by is None:
+                # Herdr's Stop button goes away with the voice, so show the one here
+                self.status.set("Agent voice is off, but this call is still on. Press Stop to end it.")
+                agent_voice.show_window(0)
             self.agent = agent
             self.agent_name.set(f"{agent['name']} ({agent['terminal']})" if agent else "Off")
         for name in agent_voice.take_presses(agent["terminal"] if agent and self.close_by is None else None):

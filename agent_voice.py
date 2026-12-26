@@ -2,7 +2,7 @@
 
 Command line, used by the buttons in Herdr:
     agent_voice.py toggle <terminal> <name>
-    agent_voice.py press <start|stop|interrupt|replay> <terminal>
+    agent_voice.py press <start|stop|interrupt|replay> <terminal> [<when clicked, in milliseconds since 1970>]
 """
 
 import contextlib
@@ -30,7 +30,7 @@ TERMINAL = re.compile(r"t[0-9a-z]{1,15}")  # Terminals on other machines look li
 LOCK_TIMEOUT = 5000  # Milliseconds
 BUTTONS = ("start", "stop", "interrupt", "replay")
 PRESS_LIMIT = 5  # Seconds a press in Herdr stays good, so the microphone never turns on late
-MARKS_LIMIT = 6000  # Characters of a paragraph searched for marks at once; keeps odd text from freezing the window
+MARKS_LIMIT = 2000  # Characters of a paragraph searched for marks at once; keeps odd text from freezing the window
 PIECE_LIMIT = 150  # Characters; keeps the audio for one under 1 MiB, the largest message the connection accepts
 
 kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -130,6 +130,11 @@ def show_window(timeout=5):
     return True
 
 
+def let_app_come_forward():
+    """Herdr is in front, so Windows would otherwise refuse to let the app show its window."""
+    ctypes.WinDLL("user32").AllowSetForegroundWindow(wintypes.DWORD(-1))  # Any program
+
+
 # Which agent is on, and its replies
 
 def patiently(change):
@@ -218,6 +223,7 @@ def turn_off(terminal=None):
 
 def toggle(terminal, name):
     """Turn this agent off if it is being read now, or else on. The button in Herdr can show an older state."""
+    let_app_come_forward()  # It does when turned off during a call
     with state_lock():
         if not (app_running() and turn_off(terminal)):
             turn_on(terminal, name)
@@ -235,16 +241,16 @@ def take_replies(terminal):
 
 # The app's call buttons, shown in Herdr
 
-def press(button, terminal):
+def press(button, terminal, clicked=None):
     """Ask the running app to press one of its buttons, if this terminal is the one that is on."""
-    pressed = time.time()  # Before any wait for the lock
+    pressed = time.time() if clicked is None else float(clicked) / 1000  # Before any wait for the lock
     if button not in BUTTONS:
         raise ValueError("Not a button")
     with state_lock():
         if not app_running() or (patiently(read_agent) or {}).get("terminal") != terminal:
             raise ValueError("Workspace Voice is not on for this terminal")
-        if button == "start":  # Herdr is in front, so Windows would refuse to let the app show a missing key
-            ctypes.WinDLL("user32").AllowSetForegroundWindow(wintypes.DWORD(-1))  # Any program
+        if button == "start":
+            let_app_come_forward()  # It does when a key is missing
         write(FOLDER / f"press-{uuid4().hex}.json", {"terminal": terminal, "button": button, "time": pressed})
 
 
@@ -420,10 +426,12 @@ def plain_text(text):
 
 def main(arguments):
     try:
-        command = {"toggle": toggle, "press": press}.get(arguments[0]) if len(arguments) == 3 else None
-        if command is None:
-            raise ValueError("Use: agent_voice.py toggle <terminal> <name>, or press <button> <terminal>")
-        command(*arguments[1:])
+        if len(arguments) == 3 and arguments[0] == "toggle":
+            toggle(*arguments[1:])
+        elif len(arguments) in (3, 4) and arguments[0] == "press":
+            press(*arguments[1:])
+        else:
+            raise ValueError("Use: agent_voice.py toggle <terminal> <name>, or press <button> <terminal> [<clicked>]")
     except (OSError, ValueError) as error:
         print(error, file=sys.stderr)
         return 1

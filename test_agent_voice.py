@@ -259,6 +259,16 @@ class PressTests(AgentVoiceTest):
             agent_voice.press("start", "t4")
             self.assertEqual(agent_voice.take_presses("t4"), [])
 
+    def test_a_slow_start_of_the_command_counts_too(self):
+        agent_voice.turn_on("t4", "Lead")
+        with patch("agent_voice.app_running", return_value=True), patch("sys.stderr"):
+            for age, taken in ((0, ["start"]), (6, [])):
+                clicked = str(int((time.time() - age) * 1000))
+                self.assertEqual(agent_voice.main(["press", "start", "t4", clicked]), 0)
+                self.assertEqual(agent_voice.take_presses("t4"), taken)
+            self.assertEqual(agent_voice.main(["press", "start", "t4", "soon"]), 1)
+            self.assertEqual(self.presses(), [])
+
     def test_presses_are_taken_once_in_the_order_pressed(self):
         for button, age in (("replay", 1), ("start", 3), ("stop", 2), ("interrupt", 4.5)):
             self.press(button, age=age)
@@ -604,6 +614,27 @@ class WindowTests(AgentVoiceTest):
 
         self.app.run = run
         return calls
+
+    def test_turning_off_during_a_call_shows_the_window(self):
+        self.fake_calls()
+        self.press("start")
+        self.wait(lambda: self.app.worker is not None)
+        agent_voice.show_window.assert_not_called()
+        agent_voice.turn_on("t5", "Other")  # Its pane gets a Stop button
+        self.wait(lambda: self.app.agent["terminal"] == "t5")
+        agent_voice.show_window.assert_not_called()
+        agent_voice.turn_off()
+        self.wait(lambda: self.app.agent is None)
+        agent_voice.show_window.assert_called_once_with(0)
+        self.assertIn("still on", self.app.status.get())
+        self.assertIsNotNone(self.app.worker)
+        self.app.stop_call()
+        self.wait(lambda: self.app.worker is None)
+        agent_voice.turn_on("t4", "Lead")
+        self.wait(lambda: self.app.agent is not None)
+        agent_voice.turn_off()
+        self.wait(lambda: self.app.agent is None)
+        agent_voice.show_window.assert_called_once()
 
     def test_presses_in_herdr_reach_their_buttons(self):
         calls = self.fake_calls()

@@ -887,9 +887,18 @@ class HookTests(AgentVoiceTest):
 
     ALLOW = b'{"decision":"allow"}'
 
-    def run_hook(self, terminal="t4", data=None, attended=None, agent=None, output=b""):
-        environment = {name: value for name, value in self.environment.items()
-                       if name not in ("HC_TERMINAL_ID", "CLAUDE_CODE_SESSION_ATTENDED")}
+    def hook_environment(self):
+        return {name: value for name, value in self.environment.items()
+                if name not in ("HC_TERMINAL_ID", "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDECODE")}
+
+    def hook_command(self, agent=None):
+        command = [str(POWERSHELL), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(HOOK)]
+        return command + (["-Agent", agent] if agent else [])
+
+    def run_hook(self, terminal="t4", data=None, attended=None, agent=None, output=b"", inside_claude=False):
+        environment = self.hook_environment()
+        if inside_claude:
+            environment["CLAUDECODE"] = "1"
         if attended:
             environment["CLAUDE_CODE_SESSION_ATTENDED"] = attended
         if terminal:
@@ -898,8 +907,7 @@ class HookTests(AgentVoiceTest):
             data = json.dumps({"hook_event_name": "Stop", "last_assistant_message": self.TEXT}, ensure_ascii=False).encode()
         elif isinstance(data, dict):
             data = json.dumps(data, ensure_ascii=False).encode()
-        command = [str(POWERSHELL), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(HOOK)]
-        result = subprocess.run(command + (["-Agent", agent] if agent else []),
+        result = subprocess.run(self.hook_command(agent),
                                 input=data, capture_output=True, env=environment, timeout=20,
                                 creationflags=subprocess.CREATE_NO_WINDOW)
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, output, b""))
@@ -973,6 +981,39 @@ class HookTests(AgentVoiceTest):
         data = {"hook_event_name": "Stop", "transcript_path": "x", "last_assistant_message": self.TEXT}
         self.assertEqual(self.spoken(data=data, agent="codex"), self.TEXT)
         self.assertIsNone(self.spoken(data={**data, "last_assistant_message": None}, agent="codex"))
+        # The given agent wins over what the input looks like
+        data.update(hookEventName="Stop", transcriptPath="x", prompt_response="Not this")
+        self.assertEqual(self.spoken(data=data, agent="codex"), self.TEXT)
+
+    def test_agents_run_by_claude_code_are_not_read(self):
+        self.start()
+        path = self.transcript(self.step(0, "Hi", "USER_INPUT"), self.step(1, "Reply"))
+        antigravity = {"hookEventName": "Stop", "transcriptPath": str(path)}
+        gemini = {"hook_event_name": "AfterAgent", "prompt_response": "Reply"}
+        for agent, output, data in (("codex", b"", None), ("antigravity", self.ALLOW, antigravity),
+                                    (None, self.ALLOW, antigravity), ("gemini", b"{}", gemini), (None, b"{}", gemini)):
+            options = {"agent": agent, "output": output, "data": data}
+            self.assertIsNone(self.spoken(inside_claude=True, attended="1", **options), options)
+            self.assertIsNotNone(self.spoken(**options), options)
+        for agent in (None, "claude"):  # Claude Code itself
+            self.assertEqual(self.spoken(inside_claude=True, attended="1", agent=agent), self.TEXT)
+
+    def test_long_input_is_taken_even_when_nothing_is_read(self):
+        for agent, output in ((None, b""), ("codex", b""), ("antigravity", self.ALLOW), ("gemini", b"{}")):
+            with subprocess.Popen(self.hook_command(agent), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, env=self.hook_environment(),
+                                  creationflags=subprocess.CREATE_NO_WINDOW) as process:
+                process.stdin.write(b"x" * 1_000_000)  # Raises if the hook ends first; subprocess.run would hide that
+                process.stdin.close()
+                self.assertEqual((process.stdout.read(), process.stderr.read()), (output, b""), agent)
+            self.assertEqual(process.returncode, 0)
+
+    def test_input_left_open_does_not_hang_a_silent_hook(self):
+        with subprocess.Popen(self.hook_command("gemini"), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              env=self.hook_environment(), creationflags=subprocess.CREATE_NO_WINDOW) as process:
+            self.addCleanup(process.kill)
+            self.assertEqual(process.wait(timeout=20), 0)
+            self.assertEqual(process.stdout.read(), b"{}")
 
     def test_gemini_reply(self):
         self.start()
@@ -996,6 +1037,14 @@ class HookTests(AgentVoiceTest):
         path = self.transcript(self.step(0, "Hi", "USER_INPUT"), self.step(1, "Old reply"),
                                self.step(2, "Next", "USER_INPUT"), self.step(3, None, tool_calls=[{"name": "x"}]))
         self.assertIsNone(self.antigravity(path))
+        # PowerShell can't read keys that differ only in case
+        unreadable = self.step(2, "Next", "USER_INPUT", args={"Path": 1, "path": 2})
+        old = self.step(0, "Hi", "USER_INPUT"), self.step(1, "Old reply")
+        self.assertIsNone(self.antigravity(self.transcript(*old, unreadable)))
+        self.assertEqual(self.antigravity(self.transcript(*old, unreadable, self.step(3, "New"))), "New")
+        # Text that only quotes such a line ends nothing
+        quoted = '{damaged "content": ' + json.dumps('{"type":"USER_INPUT"}')
+        self.assertEqual(self.antigravity(self.transcript(*old, quoted)), "Old reply")
 
     def test_antigravity_shortened_reply_is_read_in_full(self):
         self.start()

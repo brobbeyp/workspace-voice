@@ -72,6 +72,8 @@ Each agent runs `Agents/Scripts/speak.ps1` from a hook when it finishes a reply.
 - **Codex CLI**: start it with `codex --no-daemon`, so its hooks run in the Herdr terminal, and approve the hook once with `/hooks`.
 - **Antigravity CLI**: a turn that was canceled or ended in an error is not read.
 - Always pass `-Agent` for Antigravity and Gemini. They expect an answer from the hook even while nothing is read aloud.
+- An agent that Claude Code runs inside its own terminal, such as `codex exec`, is not read. This relies on the `CLAUDECODE` variable, so don't run `hc server start` from inside Claude Code: other agents' terminals could then inherit it and stay silent.
+- Agents run inside Codex, Antigravity or Gemini are not told apart, except `claude -p`. If their hook is set up, their replies are read as the pane's own.
 
 The hook passes replies to the app through `%LOCALAPPDATA%\WorkspaceVoice\agent-voice`, where each is deleted as soon as it is read. The buttons in Herdr use the same folder.
 

@@ -78,13 +78,15 @@ class AgentVoiceTest(unittest.TestCase):
         return list(self.folder.glob("press-*"))
 
     def controls(self):
-        """Return the names of the buttons that Herdr shows as working, or None without the file."""
+        """Return the names of the call buttons that Herdr shows as working, or None without the file.
+        Talk and Send are checked in test_talk."""
         try:
             controls = json.loads((self.folder / "controls.json").read_bytes())
         except FileNotFoundError:
             return None
-        self.assertEqual(list(controls), ["start", "stop", "interrupt", "replay"])
-        return [name for name, enabled in controls.items() if enabled is True]
+        self.assertEqual(list(controls), ["start", "stop", "interrupt", "replay", "talk", "send"])
+        self.assertIs(controls["send"], False)
+        return [name for name, enabled in controls.items() if enabled is True and name != "talk"]
 
 
 class SpeechTextTests(unittest.TestCase):
@@ -283,6 +285,11 @@ class PressTests(AgentVoiceTest):
             self.press(button, age=age)
         self.assertEqual(agent_voice.take_presses("t4"), ["interrupt", "start", "stop", "replay"])
         self.assertEqual((self.presses(), agent_voice.take_presses("t4")), ([], []))
+        for button, age in (("talk", 1), ("talk", 5.5), ("send", 60), ("send", 90), ("send", -60)):
+            self.press(button, age=age)
+        self.assertEqual(agent_voice.take_presses("t4", time.time() - 70), ["send", "talk"])
+        self.press("send")
+        self.assertEqual(agent_voice.take_presses("t4"), [])  # Not recording
         self.press("start")
         path, = self.presses()
         with open(path):  # It can't be deleted yet
@@ -439,6 +446,7 @@ class WindowTests(AgentVoiceTest):
             patch("sounddevice.RawOutputStream", output), patch("sounddevice.query_devices", lambda *a: {"name": "Fake"}),
             patch("sounddevice.RawInputStream", side_effect=AssertionError("microphone opened")),
             patch("websockets.asyncio.client.connect", side_effect=AssertionError("network used")),
+            patch("urllib.request.urlopen", side_effect=AssertionError("network used")),
             patch.dict(os.environ),
         ):
             change.start()

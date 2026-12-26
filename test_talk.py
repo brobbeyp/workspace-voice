@@ -1,0 +1,742 @@
+"""Offline checks of talking to an agent. Run with python -B -m unittest test_talk."""
+
+import contextlib
+import email
+import http.server
+import io
+import json
+import logging
+import os
+import queue
+import subprocess
+import threading
+import time
+import tkinter as tk
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+import urllib.error
+import wave
+
+# Before anything can read it: no test may ever use the real key
+os.environ.pop("OPENAI_API_KEY", None)
+os.environ.pop("ELEVEN_LABS_API_KEY", None)
+
+import agent_voice
+from app import App
+import talk
+import test_agent_voice
+
+
+LOUD = (b"\x00\x20" + b"\x00\xe0") * 240  # 20 ms at a quarter of full volume
+QUIET = b"\x10\x00" * 480
+NO_ANSWER = object()  # hc does not answer
+
+
+def http_error(status):
+    return urllib.error.HTTPError("https://example.com", status, "Private reason", {}, io.BytesIO(b"Private details"))
+
+
+class Answer(io.BytesIO):
+    """What OpenAI sends back."""
+
+
+def answer(text):
+    return Answer(json.dumps({"text": text, "usage": {}}).encode())
+
+
+class TalkWindowTest(test_agent_voice.WindowTests):
+    """The real window with a fake microphone, OpenAI and hc."""
+
+    def setUp(self):
+        self.frame = LOUD
+        self.microphones = []
+        self.transcriptions = []  # What was sent to OpenAI
+        self.answers = []  # Text or an error for each request; "Hello there." when it runs out
+        self.answering = threading.Event()  # Lets OpenAI answer
+        self.answering.set()
+        self.sends = []  # The arguments and options of each hc send
+        self.send_result = 0, {"started": True, "status": "working", "turn": 2}
+        self.sending = threading.Event()  # Lets hc finish
+        self.sending.set()
+        self.listing = threading.Event()  # Lets hc ls answer
+        self.listing.set()
+        self.status = "idle"
+        self.program = "claude-code"
+        self.log = io.StringIO()
+        handler = logging.StreamHandler(self.log)
+        logger = logging.getLogger("workspace_voice")
+        level = logger.level
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+        self.addCleanup(logger.setLevel, level)
+        self.addCleanup(logger.removeHandler, handler)
+        super().setUp()
+        self.addCleanup(self.let_go)
+        test = self
+
+        def microphone(**options):
+            stream = SimpleNamespace(active=True, closed=False, frames=True, options=options)
+
+            def record():
+                while not stream.closed:
+                    if stream.frames:
+                        options["callback"](test.frame, 480, None, None)
+                    time.sleep(0.002)  # Faster than real time
+
+            def close():
+                stream.closed = True
+                thread.join()
+
+            thread = threading.Thread(target=record, daemon=True)
+            stream.start, stream.close = thread.start, close
+            test.microphones.append(stream)
+            return stream
+
+        def urlopen(request, timeout):
+            test.transcriptions.append((request, request.data.read()))
+            result = test.answers.pop(0) if test.answers else "Hello there."
+            test.answering.wait(10)
+            if isinstance(result, Exception):
+                raise result
+            return result if isinstance(result, Answer) else answer(result)
+
+        def popen(arguments, **options):
+            test.sends.append((arguments, options))
+            code, output = test.send_result
+            if isinstance(code, Exception) and not isinstance(code, subprocess.TimeoutExpired):
+                raise code
+            program = SimpleNamespace(returncode=code, killed=False)
+
+            def communicate(timeout):
+                test.assertEqual(timeout, 75)
+                if isinstance(code, Exception):
+                    raise code
+                test.sending.wait(10)
+                return (output if isinstance(output, bytes) else json.dumps(output).encode()), None
+
+            program.communicate = communicate
+            program.kill = lambda: setattr(program, "killed", True)
+            test.process = program
+            return program
+
+        def terminals(environment=None):
+            test.listing.wait(10)
+            if test.status is NO_ANSWER:
+                raise subprocess.TimeoutExpired("hc", 8)
+            found = {"address": "t4", "agent": test.program, "state": "live", "status": test.status}
+            if test.status is None:
+                del found["status"]
+            return json.dumps({"terminals": [found, {**found, "address": "t5", "status": "idle"}]}).encode()
+
+        for change in (patch("sounddevice.RawInputStream", side_effect=microphone), patch("urllib.request.urlopen", urlopen),
+                       patch("talk.subprocess.Popen", popen), patch("agent_voice.list_terminals", terminals),
+                       patch("agent_voice.hc_program", lambda: "hc.exe"),
+                       patch.dict(os.environ, {"HC_TERMINAL": "t9", "hc_session": "x", "OTHER": "kept"})):
+            change.start()
+            self.addCleanup(change.stop)
+
+    def let_go(self):
+        for event in (self.answering, self.sending, self.listing):
+            event.set()
+
+    def close(self):
+        """Every test also checks that the microphone is off and nothing private was logged."""
+        self.let_go()
+        message = self.app.talk
+        if message is not None:
+            message.cancel()
+            message.thread.join(3)
+        super().close()
+        self.assertTrue(all(stream.closed for stream in self.microphones))
+        for private in ("Hello", "there", "Private", "Bearer"):
+            self.assertNotIn(private, self.log.getvalue())
+
+    def start_talking(self, seconds=0.5):
+        """Click Talk and speak for some recorded time."""
+        count = len(self.microphones)
+        self.app.talk_button.invoke()
+        self.wait(lambda: len(self.microphones) > count and "Listening" in self.app.status.get()
+                  and self.app.talk.seconds() >= seconds)
+        return self.app.talk
+
+    def say(self):
+        """Talk and send, and wait until it is over."""
+        self.start_talking()
+        self.app.talk_button.invoke()
+        self.over()
+
+    def over(self):
+        self.wait(lambda: self.app.talk is None)
+
+    def talk_buttons(self):
+        """The states of Start, Stop, Interrupt, Replay and Talk, and what Talk says."""
+        app = self.app
+        return "".join("x" if button.instate(["disabled"]) else "o" for button in (
+            app.start_button, app.stop_button, app.cut_button, app.replay_button, app.talk_button)), app.talk_button["text"]
+
+    def herdr(self):
+        """Which of Talk and Send work in Herdr."""
+        controls = json.loads((self.folder / "controls.json").read_bytes())
+        return [name for name in ("talk", "send") if controls[name]]
+
+
+# The inherited tests would only run again
+for name in dir(test_agent_voice.WindowTests):
+    if name.startswith("test_"):
+        setattr(TalkWindowTest, name, None)
+
+
+class SendingTests(TalkWindowTest):
+    def test_words_reach_the_agent_once(self):
+        self.app.saved["input"] = None
+        self.start_talking()
+        self.assertEqual(self.app.status.get(), "Listening to you for Lead. Click Send when you are done.")
+        self.assertEqual(self.app.mic_status.get(), "Mic active")
+        self.wait(lambda: self.app.meter["value"] == 0.25)
+        self.answering.clear()
+        self.app.talk_button.invoke()
+        self.wait(lambda: self.transcriptions)
+        self.assertTrue(self.microphones[0].closed)  # Before OpenAI answers
+        self.wait(lambda: self.app.mic_status.get() == "Mic idle")
+        self.assertEqual((self.app.meter["value"], self.app.status.get()), (0, "Turning your words into text…"))
+        self.answering.set()
+        self.over()
+        (arguments, options), = self.sends
+        self.assertEqual(arguments, ["hc.exe", "send", "--", "t4", "Hello there."])
+        self.assertEqual([name for name in options["env"] if name.upper().startswith("HC_")], [])
+        self.assertEqual(options["env"]["OTHER"], "kept")
+        self.assertEqual(self.shown(), "You: Hello there.")
+        self.assertEqual(self.app.status.get(), "Sent to Lead. Waiting for its reply…")
+        options = self.microphones[0].options
+        self.assertEqual([options[name] for name in ("device", "samplerate", "channels", "dtype")], [None, 24000, 1, "int16"])
+        self.assertEqual(len(self.transcriptions), 1)
+        self.say()
+        self.assertEqual(len(self.sends), 2)
+
+    def test_the_saved_microphone_is_used(self):
+        self.app.saved["input"] = ["USB mic", "MME"]
+        devices = [{"name": "Other", "hostapi": 0, "max_input_channels": 1},
+                   {"name": "USB mic", "hostapi": 0, "max_input_channels": 1}]
+        with patch("sounddevice.query_devices", lambda: devices), patch("sounddevice.query_hostapis", lambda: [{"name": "MME"}]):
+            self.start_talking()
+            self.assertEqual(self.app.mic_name.get(), "USB mic")
+            self.assertEqual(self.microphones[0].options["device"], 1)
+            devices.pop()
+            self.app.interrupt()
+            self.over()
+            self.app.talk_button.invoke()
+            self.over()
+        self.assertIn("microphone could not be used", self.app.status.get())
+        self.assertEqual((len(self.microphones), self.transcriptions, self.sends), (1, [], []))
+
+    def test_blocked_unknown_and_ended_agents_get_nothing(self):
+        for status, program, reason in (
+            ("blocked", "claude-code", "waiting for a permission or an answer"), (None, "claude-code", "could not confirm"),
+            ("new", "claude-code", "could not confirm"), (["idle"], "claude-code", "could not confirm"),
+            (NO_ANSWER, "claude-code", "could not confirm"), ("idle", "pwsh.exe", "no longer running"),
+        ):
+            self.status, self.program = status, program
+            self.say()
+            self.assertIn(reason, self.app.status.get())
+            self.assertIn("Lead", self.app.status.get())
+            self.assertEqual(self.shown(), "Hello there.")
+        self.assertEqual(self.sends, [])
+
+    def test_hc_results_are_told_apart_and_never_sent_again(self):
+        started = {"started": True}
+        for number, (result, reason) in enumerate((
+            ((3, b""), "no longer running"), ((9, b""), "waiting for a permission or an answer"),
+            ((11, b""), "no longer running"), ((10, b""), "may or may not"), ((1, started), "may or may not"),
+            ((subprocess.TimeoutExpired("hc", 75), b""), "may or may not"), ((FileNotFoundError(), b""), "could not confirm"),
+            ((0, {"started": False}), "may not have been submitted"), ((0, b""), "may not have been submitted"),
+            ((0, {"started": "yes"}), "may not have been submitted"), ((0, []), "may not have been submitted"),
+        ), 1):
+            self.send_result = result
+            self.say()
+            self.assertIn(reason, self.app.status.get(), result)
+            self.assertNotIn("Sent", self.app.status.get())
+            self.assertEqual(self.shown(), "Hello there.")
+            self.assertEqual(len(self.sends), number)
+            if isinstance(result[0], subprocess.TimeoutExpired):
+                self.assertTrue(self.process.killed)
+
+    def test_a_working_agent_queues_the_message(self):
+        self.status = "working"
+        self.send_result = 0, {"started": False, "status": "working"}
+        self.say()
+        self.assertEqual(self.app.status.get(), "Sent to Lead. Waiting for its reply…")
+        self.assertEqual(self.shown(), "You: Hello there.")
+
+    def test_an_unexpected_error_is_not_called_sent(self):
+        self.send_result = 0, {"started": True}
+        with patch("talk.send_outcome", side_effect=RuntimeError("Private")):
+            self.say()
+        self.assertIn("may or may not", self.app.status.get())
+        self.assertEqual(self.shown(), "Hello there.")
+        with patch("talk.check_agent", side_effect=RuntimeError("Private")):
+            self.say()
+        self.assertIn("nothing was sent", self.app.status.get())
+        self.assertEqual(len(self.sends), 1)
+
+
+class CancelTests(TalkWindowTest):
+    def test_cancel_while_recording(self):
+        self.start_talking()
+        self.app.cut_button.invoke()
+        self.assertEqual(self.app.status.get(), "Canceled. Nothing was sent.")
+        self.over()
+        self.settle(0.2)
+        self.assertEqual((self.transcriptions, self.sends, self.shown()), ([], [], ""))
+        self.assertEqual(self.app.status.get(), "Canceled. Nothing was sent.")
+
+    def test_a_late_result_never_affects_a_newer_message(self):
+        self.answers = ["Hello old.", "Hello new."]
+        self.answering.clear()
+        old = self.start_talking()
+        self.app.talk_button.invoke()
+        self.wait(lambda: self.transcriptions)
+        self.app.cut_button.invoke()
+        self.assertIsNone(self.app.talk)  # The microphone is off already
+        self.assertEqual(self.app.status.get(), "Canceled. Nothing was sent.")
+        new = self.start_talking()
+        self.answering.set()
+        old.thread.join(3)
+        self.settle(0.2)
+        self.assertIs(self.app.talk, new)
+        self.assertIn("Listening", self.app.status.get())
+        self.assertEqual((self.sends, self.shown(), self.microphones[1].closed), ([], "", False))
+        self.app.talk_button.invoke()
+        self.over()
+        self.assertEqual([arguments[-1] for arguments, _ in self.sends], ["Hello new."])
+
+    def test_cancel_while_the_agent_is_checked(self):
+        self.listing.clear()
+        message = self.start_talking()
+        self.app.talk_button.invoke()
+        self.wait(lambda: self.transcriptions)
+        self.settle(0.2)
+        self.app.interrupt()
+        self.listing.set()
+        message.thread.join(3)
+        self.settle(0.1)
+        self.assertEqual((self.sends, self.shown()), ([], ""))
+
+    def test_a_send_that_started_cannot_be_canceled(self):
+        self.sending.clear()
+        self.start_talking()
+        self.app.talk_button.invoke()
+        self.wait(lambda: self.app.status.get() == "Sending to Lead…")
+        self.assertEqual(self.talk_buttons(), ("xxxxx", "Talk to agent"))
+        self.app.interrupt()
+        self.assertEqual(self.app.status.get(), "Sending to Lead…")
+        self.sending.set()
+        self.over()
+        self.assertIn("Sent to Lead", self.app.status.get())
+
+    def test_interrupt_from_herdr_cancels(self):
+        self.start_talking()
+        self.press("interrupt")
+        self.over()
+        self.assertEqual((self.transcriptions, self.app.status.get()), ([], "Canceled. Nothing was sent."))
+
+
+class AgentChangeTests(TalkWindowTest):
+    CHANGES = (("turned off", lambda: agent_voice.turn_off()), ("switched", lambda: agent_voice.turn_on("t5", "Other")))
+
+    def test_while_recording(self):
+        for reason, change in self.CHANGES:
+            agent_voice.turn_on("t4", "Lead")
+            self.wait(lambda: self.app.agent and self.app.agent["terminal"] == "t4")
+            self.start_talking()
+            change()
+            self.over()
+            self.assertIn(reason, self.app.status.get())
+            self.assertIn("nothing was sent", self.app.status.get())
+        self.assertEqual((self.transcriptions, self.sends), ([], []))
+
+    def test_agent_that_ended_while_recording(self):
+        self.start_talking()
+        with patch("app.AGENT_CHECK", 0):
+            self.program = "pwsh.exe"
+            self.app.next_check = 0
+            self.over()
+        self.assertIn("nothing was sent", self.app.status.get())
+        self.assertEqual((self.transcriptions, self.sends), ([], []))
+
+    def test_while_becoming_text(self):
+        for reason, change in self.CHANGES:
+            agent_voice.turn_on("t4", "Lead")
+            self.wait(lambda: self.app.agent and self.app.agent["terminal"] == "t4")
+            self.answering.clear()
+            count = len(self.transcriptions)
+            self.start_talking()
+            self.app.talk_button.invoke()
+            self.wait(lambda: len(self.transcriptions) > count)
+            change()
+            self.wait(lambda: (self.app.agent or {}).get("terminal") != "t4")
+            agent_voice.turn_on("t4", "Lead")  # Back again doesn't bring the message back
+            self.wait(lambda: self.app.agent and self.app.agent["terminal"] == "t4")
+            self.answering.set()
+            self.over()
+            self.assertIn(reason, self.app.status.get())
+            self.assertEqual(self.shown(), "Hello there.")
+        self.assertEqual(self.sends, [])
+
+    def test_just_before_sending(self):
+        for reason, change in self.CHANGES:
+            agent_voice.turn_on("t4", "Lead")
+            self.wait(lambda: self.app.agent and self.app.agent["terminal"] == "t4")
+            # The window can't see this change in time
+            with patch("talk.check_agent", side_effect=lambda terminal, change=change: (change(), (None, "idle"))[1]):
+                self.say()
+            self.assertIn(reason, self.app.status.get())
+            self.assertEqual(self.shown(), "Hello there.")
+        with patch("talk.check_agent", return_value=(None, "idle")):
+            agent_voice.turn_on("t4", "Lead")
+            self.wait(lambda: self.app.agent and self.app.agent["terminal"] == "t4")
+            self.start_talking()
+            with patch("agent_voice.patiently", side_effect=PermissionError):
+                self.app.talk_button.invoke()
+                self.app.talk.thread.join(3)
+            self.over()
+        self.assertIn("could not confirm", self.app.status.get())
+        self.assertEqual(self.sends, [])
+
+
+class RecordingTests(TalkWindowTest):
+    def test_nothing_heard_sends_nothing(self):
+        self.start_talking(0.02)
+        self.microphones[0].frames = False
+        self.settle(0.05)
+        self.app.talk.audio[:] = [LOUD] * 14  # 0.28 s
+        self.app.talk_button.invoke()
+        self.over()
+        self.assertEqual((self.app.status.get(), self.transcriptions), (talk.NOTHING_HEARD, []))
+
+    def test_silence_sends_nothing(self):
+        self.frame = QUIET
+        self.say()
+        self.assertEqual((self.app.status.get(), self.transcriptions), (talk.NOTHING_HEARD, []))
+
+    def test_noise_and_empty_text_send_nothing(self):
+        for text in ("", "  \n", "[Noise]", " [silence] ", "...", "/ !", "\x1b\x07"):
+            self.answers = [text]
+            self.say()
+            self.assertEqual((self.app.status.get(), self.sends), (talk.NOTHING_HEARD, []), text)
+
+    def test_the_limit_shows_the_words_without_sending(self):
+        with patch("talk.RECORDING_LIMIT", 0.3):
+            self.app.start_talk()
+            self.over()
+        self.assertTrue(self.microphones[0].closed)
+        self.assertIn("5 minute limit", self.app.status.get())
+        self.assertEqual((self.shown(), self.sends), ("Hello there.", []))
+        self.assertEqual(talk.RECORDING_LIMIT, 300)
+
+    def test_microphone_failures_discard_the_recording(self):
+        def stop(stream):
+            stream.active = False
+
+        for fail in (stop, lambda stream: stream.options["finished_callback"](),
+                     lambda stream: setattr(stream, "frames", False)):
+            self.start_talking()
+            with patch("talk.STALL_LIMIT", 0.2):
+                fail(self.microphones[-1])
+                self.over()
+            self.assertIn("microphone stopped working", self.app.status.get())
+            self.assertTrue(self.microphones[-1].closed)
+        self.assertEqual((self.transcriptions, self.sends), ([], []))
+        self.assertEqual(self.talk_buttons(), ("oxxxo", "Talk to agent"))
+
+    def test_a_reading_is_cut_before_the_microphone_opens(self):
+        self.read("One.")
+        reading = self.app.reading
+        opened = []
+        original = talk.resolve_device
+        with patch("talk.resolve_device", lambda *a: opened.append(reading.thread.is_alive()) or original(*a)):
+            self.start_talking()
+        self.assertTrue(reading.stop.is_set())
+        self.assertEqual(opened, [False])
+
+    def test_cancel_before_the_microphone_opens(self):
+        self.stuck = True
+        self.read("One.")
+        self.app.start_talk()
+        self.app.interrupt()
+        self.over()
+        self.assertEqual(self.microphones, [])
+
+    def test_closing_the_window(self):
+        message = self.start_talking()
+        self.reply("Two.")
+        self.wait(lambda: self.app.waiting)
+        self.closing_time()
+        self.assertTrue(self.microphones[0].closed)
+        message.thread.join(3)
+        self.assertEqual((self.transcriptions, self.sends, self.spoken), ([], [], []))
+
+    def test_closing_the_window_while_becoming_text(self):
+        self.answering.clear()
+        message = self.start_talking()
+        self.app.talk_button.invoke()
+        self.wait(lambda: self.transcriptions)
+        self.assertLess(self.closing_time(), 1)  # Doesn't wait for the network
+        self.answering.set()
+        message.thread.join(3)
+        self.assertEqual(self.sends, [])
+
+
+class WithTheAppTests(TalkWindowTest):
+    def test_replies_wait_until_it_is_over(self):
+        for finish, words in ((self.app.talk_button.invoke, None), (self.app.cut_button.invoke, None),
+                              (self.app.talk_button.invoke, "Hello there.")):
+            if words:
+                self.status = "blocked"
+            count = len(self.spoken)
+            self.start_talking()
+            for text in ("One.", "Two."):
+                self.reply(text)
+                self.wait(lambda: self.app.waiting == text)
+            self.settle(0.1)
+            self.assertEqual(len(self.spoken), count)
+            finish()
+            self.wait(lambda: len(self.spoken) > count)
+            self.assertEqual(self.spoken[count:], [("Two. ", "one")])
+        # Words that weren't sent are still there to copy, and so is the reason
+        self.assertIn("waiting for a permission", self.shown())
+        self.assertIn("Hello there.\n\nTwo.", self.shown())
+        self.app.interrupt()
+        self.wait(lambda: self.app.reading is None)
+        self.status = "idle"
+        self.say()
+        self.read("Three.")
+        self.assertEqual(self.shown(), "Three.")
+
+    def test_a_reason_is_not_kept_for_later_replies(self):
+        self.start_talking()
+        self.app.interrupt()
+        self.over()
+        self.read("One.")
+        self.assertEqual(self.shown(), "One.")
+
+    def test_button_states(self):
+        calls = self.fake_calls()
+        self.assertEqual(self.talk_buttons(), ("oxxxo", "Talk to agent"))
+        self.read("One.")
+        self.assertEqual(self.talk_buttons(), ("oxoxo", "Talk to agent"))
+        self.wait(lambda: self.herdr() == ["talk"])
+        self.answering.clear()
+        self.start_talking()
+        self.assertEqual(self.talk_buttons(), ("xxoxo", "Send"))
+        self.wait(lambda: self.herdr() == ["send"])
+        self.assertEqual(str(self.app.mic_button["state"]), "disabled")
+        self.app.start()
+        self.app.replay()
+        self.app.apply_settings()
+        self.assertIn("Listening", self.app.status.get())
+        self.assertEqual((calls, self.app.waiting), ([], None))
+        self.app.talk_button.invoke()
+        self.assertEqual(self.talk_buttons(), ("xxoxx", "Talk to agent"))
+        self.wait(lambda: self.herdr() == [])
+        self.answering.set()
+        self.over()
+        self.assertEqual(self.talk_buttons(), ("oxxoo", "Talk to agent"))
+        self.app.start()
+        self.assertEqual(self.talk_buttons(), ("xooxx", "Talk to agent"))
+        self.app.start_talk()
+        self.assertIsNone(self.app.talk)
+        self.wait(lambda: self.herdr() == [])
+        self.app.stop_call()
+        self.wait(lambda: self.app.worker is None)
+        self.assertEqual(self.talk_buttons(), ("oxxoo", "Talk to agent"))
+        agent_voice.turn_off()
+        self.wait(lambda: self.app.agent is None)
+        self.assertEqual(self.talk_buttons(), ("oxxox", "Talk to agent"))
+
+    def test_talk_without_a_key_opens_settings(self):
+        self.app.saved["openai_key"] = ""
+        self.press("talk")
+        self.wait(lambda: agent_voice.show_window.called)
+        self.assertEqual(self.app.tabs.select(), str(self.app.settings_tab))
+        self.assertIn("OpenAI API key", self.app.settings_status.get())
+        self.assertEqual((self.app.talk, self.microphones), (None, []))
+
+    def test_talk_needs_no_elevenlabs_key(self):
+        self.app.saved["eleven_key"] = ""
+        self.say()
+        self.assertEqual(len(self.sends), 1)
+
+    def test_controls_fit_the_smallest_window(self):
+        window = tk.Toplevel(self.root)
+        window.withdraw()
+        app = App(window, [], [], {})
+        scaling = self.root.winfo_fpixels("1i") / 96
+        for status in ("Mic idle", "Waiting for mic audio", "Mic disconnected · retrying"):
+            app.mic_status.set(status)
+            window.update_idletasks()
+            # 18 of padding on each side and the border of the tabs
+            self.assertLessEqual(app.talk_button.master.winfo_reqwidth() + 40, window.minsize()[0] * max(scaling, 1))
+        window.destroy()
+
+
+class HerdrPressTests(TalkWindowTest):
+    def test_talk_and_send(self):
+        self.wait(lambda: self.herdr() == ["talk"])
+        self.press("send")
+        self.wait(lambda: not self.presses())
+        self.assertIsNone(self.app.talk)
+        self.press("talk")
+        self.wait(lambda: self.app.talk and self.app.talk.seconds() > 0.5 and self.herdr() == ["send"])
+        self.press("talk")  # A double click, or an outdated icon
+        self.press("start")
+        self.wait(lambda: not self.presses())
+        self.settle(0.1)
+        self.assertEqual((self.app.talk.phase, len(self.microphones)), ("recording", 1))
+        agent_voice.show_window.assert_not_called()
+        self.press("send")
+        self.wait(lambda: self.sends)
+        self.over()
+        self.press("send")
+        self.wait(lambda: not self.presses())
+        self.settle(0.1)
+        self.assertEqual((len(self.sends), len(self.microphones)), (1, 1))
+
+    def test_old_presses(self):
+        self.press("talk", age=5.5)
+        self.wait(lambda: not self.presses())
+        self.assertIsNone(self.app.talk)
+        self.start_talking()
+        self.press("send", age=30)  # From an earlier recording
+        self.wait(lambda: not self.presses())
+        self.assertEqual(self.app.talk.phase, "recording")
+        self.app.talk.started -= 60
+        self.press("send", age=30)  # Late, but from this one
+        self.over()
+        self.assertEqual(len(self.sends), 1)
+
+    def test_talk_during_a_call_does_nothing(self):
+        self.fake_calls()
+        self.app.start()
+        self.press("talk")
+        self.wait(lambda: not self.presses())
+        self.assertIsNone(self.app.talk)
+        agent_voice.show_window.assert_not_called()
+        self.app.stop_call()
+        self.wait(lambda: self.app.worker is None)
+
+
+class PrivacyTests(TalkWindowTest):
+    def test_nothing_private_is_logged_or_written(self):
+        written = []
+        original = agent_voice.write
+
+        def write(path, data):
+            written.append(json.dumps(data))
+            original(path, data)
+
+        with patch("agent_voice.write", write):
+            for answers, result in (([], (0, {"started": True})), ([], (9, b"Private words")),
+                                    ([http_error(500), http_error(400)], None),
+                                    ([Answer(b'{"error": "Private"}')], None), ([RuntimeError("Private")], None)):
+                self.answers, self.send_result = list(answers), result or self.send_result
+                self.say()
+                self.assertNotIn("Private", self.app.status.get())
+                self.settle(0.25)
+        self.assertNotIn("Hello", " ".join(written))
+        for path in self.local.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(b"Hello", path.read_bytes(), path)
+                self.assertNotIn(b"RIFF", path.read_bytes(), path)
+        log = self.log.getvalue()
+        for expected in ("recording started", "recording ended after", "http=500", "exit code 9", "Talk ended: sent"):
+            self.assertIn(expected, log)
+
+
+class TextTests(unittest.TestCase):
+    def test_words_are_one_safe_line(self):
+        for text, expected in (
+            (" Hello\r\n  there,\tagent.\n", "Hello there, agent."), ("a\x1b[31mb\x07\x00c\x7f\x9bd", "a[31mbcd"),
+            ("one\u2028two\u0085three", "one two three"), ("\u202e/\u200bclear it", "clear it"),
+            ("/clear", "clear"), (" / ! #@$ /compact now", "compact now"), ("Use a/b and #3!", "Use a/b and #3!"),
+            ("-- force it", "-- force it"), ("José, ça va?", "José, ça va?"), ("\ud800ok", "ok"),
+            ("/[noise]", ""), ("?!", ""), ("[Music]", ""),
+        ):
+            self.assertEqual(talk.clean_words(text), expected, repr(text))
+
+
+class TranscribeTests(unittest.TestCase):
+    def transcribe(self, *results, wanted=lambda: True, key="key"):
+        """Return the text or problem, and how many requests were made."""
+        with patch("urllib.request.urlopen", side_effect=results) as opened, patch.object(talk.LOG, "warning") as warned:
+            try:
+                result = talk.transcribe(key, b"audio", wanted)
+            except talk.TalkProblem as problem:
+                result = str(problem)
+        self.assertNotIn("Private", result + str(warned.mock_calls))
+        return result, opened.call_count
+
+    def test_only_network_and_server_failures_are_retried_once(self):
+        for failure in (urllib.error.URLError("Private"), TimeoutError("Private"), ConnectionResetError("Private"),
+                        http_error(500), http_error(503)):
+            self.assertEqual(self.transcribe(failure, answer("Yes.")), ("Yes.", 2))
+        result, count = self.transcribe(TimeoutError(), OSError(), answer("No."))
+        self.assertEqual(count, 2)
+        self.assertIn("could not be reached", result)
+        for status, reason in ((401, "refused the key"), (403, "refused the key"), (429, "too many requests"), (400, "HTTP 400")):
+            result, count = self.transcribe(http_error(status), answer("No."))
+            self.assertEqual(count, 1)
+            self.assertIn(reason, result)
+        self.assertIn("HTTP 502", self.transcribe(http_error(500), http_error(502))[0])
+        for body in (b"Private", b"[]", b"{}", b'{"text": null}'):
+            result, count = self.transcribe(Answer(body), answer("No."))
+            self.assertEqual(count, 1)
+            self.assertIn("could not read", result)
+
+    def test_canceled_is_not_retried_and_a_bad_key_is_not_sent(self):
+        self.assertEqual(self.transcribe(TimeoutError(), answer("No."), wanted=lambda: False)[1], 1)
+        for key in ("Private\n", "Privaté"):
+            result, count = self.transcribe(answer("No."), key=key)
+            self.assertEqual(count, 0)
+            self.assertIn("invalid characters", result)
+
+    def test_request_is_a_complete_form_with_a_wav_file(self):
+        requests = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                requests.append((self.headers, self.rfile.read(int(self.headers["Content-Length"]))))
+                if len(requests) == 1:
+                    self.send_error(503)
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"text": "Yes."}')
+
+            def log_message(self, *arguments):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with patch("talk.TRANSCRIPTION_URL", f"http://127.0.0.1:{server.server_port}/"):
+            self.assertEqual(talk.transcribe("test-key", talk.wav(LOUD * 50), lambda: True), "Yes.")
+        self.assertEqual(len(requests), 2)
+        for headers, body in requests:  # The second has the same audio
+            self.assertEqual(headers["Authorization"], "Bearer test-key")
+            form = email.message_from_bytes(b"Content-Type: " + headers["Content-Type"].encode() + b"\r\n\r\n" + body)
+            parts = {part.get_param("name", header="Content-Disposition"): part for part in form.get_payload()}
+            self.assertEqual(list(parts), ["model", "response_format", "file"])
+            self.assertEqual(parts["model"].get_payload(), "gpt-4o-mini-transcribe")
+            self.assertEqual(parts["response_format"].get_payload(), "json")
+            self.assertEqual(parts["file"].get_filename(), "speech.wav")
+            start = body.index(b"RIFF")
+            with wave.open(io.BytesIO(body[start:body.rindex(b"\r\n--")])) as audio:
+                self.assertEqual((audio.getframerate(), audio.getnchannels(), audio.getsampwidth()), (24000, 1, 2))
+                self.assertEqual(audio.readframes(10**6), LOUD * 50)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2,7 +2,7 @@
 
 Command line, used by the buttons in Herdr:
     agent_voice.py toggle <terminal> <name>
-    agent_voice.py press <start|stop|interrupt|replay> <terminal> [<when clicked, in milliseconds since 1970>]
+    agent_voice.py press <start|stop|interrupt|replay|talk|send> <terminal> [<when clicked, in milliseconds since 1970>]
 """
 
 import contextlib
@@ -29,7 +29,7 @@ MUTEX = os.getenv("WORKSPACE_VOICE_MUTEX", r"Local\WorkspaceVoice")  # speak.ps1
 TERMINAL = re.compile(r"t[0-9a-z]{1,15}")  # Terminals on other machines look like "vps/t7"
 LOCK_TIMEOUT = 5000  # Milliseconds
 SUPPORTED_AGENTS = frozenset({"claude-code", "antigravity", "codex", "gemini", "gemini-cli"})  # Names from hc ls
-BUTTONS = ("start", "stop", "interrupt", "replay")
+BUTTONS = ("start", "stop", "interrupt", "replay", "talk", "send")
 PRESS_LIMIT = 5  # Seconds a press in Herdr stays good, so the microphone never turns on late
 MARKS_LIMIT = 2000  # Characters of a paragraph searched for marks at once; keeps odd text from freezing the window
 PIECE_LIMIT = 150  # Characters; keeps the audio for one under 1 MiB, the largest message the connection accepts
@@ -250,20 +250,25 @@ def press(button, terminal, clicked=None):
     with state_lock():
         if not app_running() or (patiently(read_agent) or {}).get("terminal") != terminal:
             raise ValueError("Workspace Voice is not on for this terminal")
-        if button == "start":
+        if button in ("start", "talk"):
             let_app_come_forward()  # It does when a key is missing
         write(FOLDER / f"press-{uuid4().hex}.json", {"terminal": terminal, "button": button, "time": pressed})
 
 
-def take_presses(terminal):
-    """Delete every waiting press and return this terminal's recent ones in order. None only deletes them."""
+def take_presses(terminal, recording_since=None):
+    """Delete every waiting press and return this terminal's recent ones in order. None only deletes them.
+
+    The microphone is on until Send is pressed, so that one is good at any age if it belongs to this recording.
+    """
     now = time.time()
     presses = []
     for waiting in take("press-*.json"):
         with contextlib.suppress(KeyError, TypeError):
             # One from the future is as suspect as an old one: the clock was changed. A second allows for its steps.
             if (terminal is not None and waiting["terminal"] == terminal and waiting["button"] in BUTTONS
-                    and -1 <= now - waiting["time"] <= PRESS_LIMIT):
+                    and -1 <= now - waiting["time"]
+                    and (recording_since is not None and waiting["time"] >= recording_since
+                         if waiting["button"] == "send" else now - waiting["time"] <= PRESS_LIMIT)):
                 presses.append((waiting["time"], waiting["button"]))
     return [button for _, button in sorted(presses)]
 
@@ -312,11 +317,29 @@ def start_app():
 
 # Checking on the agent
 
-def list_terminals():
+HC_FAILURES = (OSError, subprocess.SubprocessError, AttributeError, KeyError, TypeError, ValueError)  # No clear answer
+
+
+def hc_program():
+    return str(shutil.which("hc") or Path(os.environ["LOCALAPPDATA"]) / "Programs/herdr-core/hc.exe")
+
+
+def list_terminals(environment=None):
     """Return what hc ls prints."""
-    program = shutil.which("hc") or Path(os.environ["LOCALAPPDATA"]) / "Programs/herdr-core/hc.exe"
-    return subprocess.run([str(program), "ls"], stdin=subprocess.DEVNULL, capture_output=True, timeout=8, check=True,
-                          creationflags=subprocess.CREATE_NO_WINDOW).stdout
+    return subprocess.run([hc_program(), "ls"], stdin=subprocess.DEVNULL, capture_output=True, timeout=8, check=True,
+                          env=environment, creationflags=subprocess.CREATE_NO_WINDOW).stdout
+
+
+def find_agent(terminal, environment=None):
+    """Return what Herdr says about the supported agent in this terminal, or None if none is running there.
+
+    Blocks, so call it off the main thread. Raises one of HC_FAILURES without a clear answer.
+    """
+    terminals = {item["address"]: item for item in json.loads(list_terminals(environment))["terminals"]}
+    found = terminals.get(terminal)
+    if found is None or found.get("agent") not in SUPPORTED_AGENTS or found.get("state") != "live":
+        return None
+    return found
 
 
 def agent_gone(terminal):
@@ -325,10 +348,8 @@ def agent_gone(terminal):
     Blocks, so call it off the main thread.
     """
     try:
-        terminals = {item["address"]: item for item in json.loads(list_terminals())["terminals"]}
-        found = terminals.get(terminal)
-        return found is None or found.get("agent") not in SUPPORTED_AGENTS or found.get("state") != "live"
-    except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
+        return find_agent(terminal) is None
+    except HC_FAILURES:
         return False
 
 

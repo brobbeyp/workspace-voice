@@ -54,11 +54,24 @@ The assistant keeps short, dated facts between calls: lasting goals, preferences
 Click the speaker button on a Claude Code, Antigravity CLI, Codex CLI or Gemini CLI pane in Herdr to have that agent's replies read aloud in your chosen voice. This opens the app if needed. Click it again to turn it off, or click another agent's button to switch. The Call tab shows which agent is on.
 
 - Only one agent is read at a time, and it always starts off: closing the app turns it off, and so does the agent ending.
-- Reading a reply uses only ElevenLabs, not OpenAI or the microphone. The text of each reply is sent to ElevenLabs.
+- Reading a reply uses only ElevenLabs, not OpenAI or the microphone (talking to the agent, below, uses both). The text of each reply is sent to ElevenLabs.
 - Code blocks, tables and web addresses are skipped. Long replies are read in full, as in calls; click Interrupt to stop.
 - Replies that arrive during a call wait until it ends. Only the newest waiting reply is read.
 - **Interrupt** stops a reading and **Replay reply** repeats the last one.
-- While an agent is on, its pane also has **Start call**, **Stop call**, **Interrupt** and **Replay reply** buttons. They press the same buttons in the app, so they are dimmed when those are. **Start call** turns on the microphone, as in the app. A press the app can't act on within 5 seconds is dropped. Turning the agent off doesn't end a call, so the app comes forward to show its Stop button.
+- While an agent is on, its pane also has **Start call**, **Stop call**, **Interrupt** and **Replay reply** buttons. They press the same buttons in the app, so they are dimmed when those are. **Start call** turns on the microphone, as in the app. A press the app can't act on within 5 seconds is dropped, except **Send** (below), because the microphone is on until then. Turning the agent off doesn't end a call, so the app comes forward to show its Stop button.
+
+#### Talking to the agent
+Click the microphone button on that agent's pane, or **Talk to agent** in the app, and speak. Click it again (now **Send**) when you are done. Your words are typed into the agent and submitted right away, and its reply is read aloud.
+
+- The microphone is on only between the two clicks. **Interrupt** cancels: nothing is sent. It also works while your words are being turned into text, but not once they are being sent.
+- The recording is sent to OpenAI to become text, using the microphone chosen in Settings. It is kept in memory only, never in a file, and your words are not logged.
+- The message goes to the agent whose voice was on when you started. If you switch agents, turn the voice off or the agent ends, nothing is sent.
+- Nothing is typed while the agent waits for a permission or an answer. Answer it in its pane first.
+- If your words could not be sent, they stay in the app's text box to copy, and the status line says why. If it says they may or may not have arrived, or may not have been submitted, look at the agent's pane before sending them again.
+- After 5 minutes the microphone turns off. The words are shown in the app but not sent.
+- Marks that agents read as commands (`/ ! # @ $`) are removed from the start of a message, so you can't run a command by voice.
+- If you have an unfinished message typed in the agent's pane, Herdr waits up to a minute for you to finish it before typing yours.
+- Talking and calls can't overlap. Agent replies that arrive while you talk wait until your message is sent, canceled or failed.
 
 Each agent runs `Agents/Scripts/speak.ps1` from a hook when it finishes a reply. The hook must be set up once in that agent's own settings:
 
@@ -132,6 +145,7 @@ If you see "Please configure your API keys" error:
 - `voice.py`: Main voice processing module with all improvements
 - `memory.py`: What the assistant remembers between calls
 - `agent_voice.py`: Which Herdr agent is read aloud, and its replies
+- `talk.py`: Records a message for the Herdr agent, turns it into text and sends it
 - `app.py`: GUI application that handles settings and user interface
 - `launcher.py`: Simple launcher script
 - `launch.bat`: Windows batch file for easy launching

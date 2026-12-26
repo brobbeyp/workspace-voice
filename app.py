@@ -16,6 +16,7 @@ from diagnostics import (LOG, LOG_PATH, configure_logging, failure_details,
                          install_hooks, log_exception)
 from memory import MemoryStore
 from settings import load_settings, save_settings
+from talk import GONE, SWITCHED, TURNED_OFF, Talk
 from voice import (SPEECH_MODEL, ConversationDisconnected, VoiceListError, VoiceSession,
                    conversation_model, device_label, list_voices, session_error)
 
@@ -133,6 +134,9 @@ class App:
         self.agent_reply = ""  # The last one shown, for Replay
         self.waiting = None  # The newest agent reply not read yet
         self.reading = None
+        self.talk = None  # The message being recorded, turned into text or sent
+        self.unsent = ""  # The words of the last message, if it wasn't sent
+        self.unsent_reason = ""
         self.next_check = 0.0
         self.checking = False
         self.close_by = None
@@ -141,7 +145,7 @@ class App:
         self.mic_status = tk.StringVar(value="Mic idle")
         self.speaker_status = tk.StringVar(value="Speaker idle")
         root.title("Workspace Voice")
-        root.minsize(660, 430)  # "Mic disconnected · retrying" needs 632 at 100% scaling
+        root.minsize(660, 430)  # "Mic disconnected · retrying" needs 655 at 100% scaling
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.tabs = ttk.Notebook(root)
         self.tabs.pack(fill="both", expand=True)
@@ -203,10 +207,12 @@ class App:
         self.cut_button.pack(side="left")
         self.replay_button = ttk.Button(controls, text="Replay reply", command=self.replay, state="disabled")
         self.replay_button.pack(side="left", padx=5)
+        self.talk_button = ttk.Button(controls, text="Talk to agent", width=13, command=self.press_talk, state="disabled")
+        self.talk_button.pack(side="left")
         self.controls = {"start": self.start_button, "stop": self.stop_button,  # Also pressed from Herdr
                          "interrupt": self.cut_button, "replay": self.replay_button}
-        self.meter = ttk.Progressbar(controls, maximum=1, length=110)
-        self.meter.pack(side="right")
+        self.meter = ttk.Progressbar(controls, maximum=1, length=45)
+        self.meter.pack(side="right", fill="x", expand=True)  # As wide as the window allows
         ttk.Label(controls, textvariable=self.mic_status).pack(side="right", padx=5)
         self.wrapped_label(panel, self.status).grid(row=10, column=0, columnspan=3, sticky="ew", pady=(7, 0))
         self.mic_button = ttk.Button(panel, text="Reconnect microphone", command=self.choose_microphone, state="disabled")
@@ -278,7 +284,7 @@ class App:
         else:
             self.show_voice()
         self.settings_status.set("Settings saved. Voice applies to the next reply. Keys and devices apply to the next call.")
-        if self.worker is None:
+        if self.worker is None and self.talk is None:
             self.status.set("Settings saved")
 
     def current_voice(self):
@@ -387,15 +393,18 @@ class App:
         available = any(index is not None and known == identity for index, known in options.values())
         return identity[0] if available else f"{identity[0]} (unavailable)"
 
+    def openai_key_in_use(self):
+        return os.getenv("OPENAI_API_KEY", self.saved["openai_key"])
+
     def start(self):
-        if self.worker is not None:
+        if self.worker is not None or self.talk is not None:
             return
         if not self.saved["openai_key"] or not self.saved["eleven_key"]:
             self.settings_status.set("Enter both API keys and click Save settings.")
             self.tabs.select(self.settings_tab)
             return
         config = dict(
-            openai_key=os.getenv("OPENAI_API_KEY", self.saved["openai_key"]), 
+            openai_key=self.openai_key_in_use(),
             eleven_key=self.eleven_key_in_use(),
             model=conversation_model(),
             input=next((index for index, identity in self.inputs.values() if identity == self.saved.get("input")), None),
@@ -405,6 +414,7 @@ class App:
         )
         previous = self.reading
         self.stop_reading()
+        self.unsent = self.unsent_reason = ""
         self.memory_note.set("")
         self.model.set(config["model"])
         # Settings saved from here on apply to the next call, so hold what this one uses
@@ -421,6 +431,7 @@ class App:
         if previous is not None:
             self.worker = threading.Thread(target=self.run_after, args=(previous, config), daemon=True)
         self.worker.start()
+        self.show_talk()
 
     def open_log(self):
         try:
@@ -510,15 +521,126 @@ class App:
     def interrupt(self):
         if self.worker is not None:
             self.commands.put(("interrupt", None))
+        elif self.talk is not None:
+            self.cancel_talk("Canceled. Nothing was sent.")
         elif self.reading is not None:
             self.stop_reading()
 
     def replay(self):
         if self.worker is not None:
             self.commands.put(("replay", None))
-        elif self.agent_reply and (self.reading is None or self.reading.stop.is_set()):
+        elif self.agent_reply and self.talk is None and (self.reading is None or self.reading.stop.is_set()):
             self.waiting = self.waiting or self.agent_reply
             self.read_next()
+
+    def can_talk(self):
+        return self.agent is not None and self.worker is None and self.talk is None and self.close_by is None
+
+    def press_talk(self):
+        if self.talk is None:
+            self.start_talk()
+        else:
+            self.send_talk()
+
+    def start_talk(self):
+        """Listen to the microphone for the agent that is on."""
+        if not self.can_talk():
+            return
+        key = self.openai_key_in_use()
+        if not key:
+            self.settings_status.set("Enter your OpenAI API key and click Save settings.")
+            self.tabs.select(self.settings_tab)
+            return
+        previous = self.reading
+        self.stop_reading()
+        self.unsent = self.unsent_reason = ""
+        self.talk = Talk(self.agent, key, self.saved.get("input"), self.events, previous and previous.thread)
+        self.status.set("Turning on the microphone…")
+        self.show_talk()
+        self.talk.thread.start()
+
+    def send_talk(self):
+        if self.talk is not None:
+            self.talk.finish()  # Does nothing unless it is recording
+            self.show_talk()
+
+    def cancel_talk(self, why):
+        if self.talk.cancel():
+            self.status.set(why)
+            self.unsent_reason = why
+            self.show_talk()
+            if self.talk.microphone_off.is_set():
+                self.end_talk()  # Or else once it is off
+
+    def agent_left(self, recording, writing):
+        """Keep a message from reaching an agent that is no longer the one that is on."""
+        if self.talk is not None and self.talk.phase == "recording":
+            self.cancel_talk(recording)
+        elif self.talk is not None:
+            self.talk.hold(writing)
+
+    def talk_event(self, name, value):
+        if name == "listening" and self.talk.phase == "recording":
+            self.status.set(f"Listening to you for {self.talk.name}. Click Send when you are done.")
+        elif name == "closed":
+            self.show_microphone_off()
+            if self.talk.phase == "writing":
+                self.status.set("Turning your words into text…")
+        elif name == "sending":
+            self.status.set(f"Sending to {self.talk.name}…")
+        elif name == "ended":
+            if value is not None:
+                status, words, sent = value
+                self.status.set(status)
+                if words:
+                    self.show_text(f"You: {words}" if sent else words)
+                if not sent:
+                    self.unsent, self.unsent_reason = words, status
+            self.end_talk()
+            return
+        self.show_talk()
+
+    def end_talk(self):
+        self.talk = None
+        self.show_microphone_off()
+        self.start_button.configure(state="normal")
+        self.cut_button.configure(state="disabled")
+        self.replay_button.configure(state="normal" if self.agent_reply else "disabled")
+        self.show_talk()
+        self.read_next()
+        if self.waiting is None and not self.unsent:
+            self.unsent_reason = ""  # Only for a reply that would have replaced it at once
+
+    def show_talk(self):
+        """Match the buttons to the message being recorded or sent, if any."""
+        phase = self.talk and self.talk.phase
+        self.talk_button.configure(text="Send" if phase == "recording" else "Talk to agent",
+                                   state="normal" if phase == "recording" or self.can_talk() else "disabled")
+        if phase is not None:
+            self.start_button.configure(state="disabled")
+            self.replay_button.configure(state="disabled")
+            self.cut_button.configure(state="normal" if phase in ("recording", "writing") else "disabled")
+
+    def show_microphone_off(self):
+        self.live_devices = {}
+        self.show_devices()
+        self.mic_status.set("Mic idle")
+        self.meter["value"] = 0
+
+    def button_states(self):
+        """Which buttons work now, for Herdr. Talk and Send are separate there, so a late click can't do the opposite."""
+        return {**{name: button.instate(["!disabled"]) for name, button in self.controls.items()},
+                "talk": self.can_talk(), "send": self.talk is not None and self.talk.phase == "recording"}
+
+    def press_from_herdr(self, name):
+        if name == "talk":
+            self.start_talk()
+        elif name == "send":
+            self.send_talk()
+        else:
+            self.controls[name].invoke()  # Does nothing if the button is disabled
+        if name in ("start", "talk") and self.worker is None and self.talk is None:
+            agent_voice.show_window(0)  # A key is missing, and Settings says so
 
     def watch_agent(self):
         """Follow the agent chosen in Herdr, and pick up its replies and the buttons pressed there."""
@@ -531,6 +653,10 @@ class App:
             if (agent or {}).get("terminal") != (self.agent or {}).get("terminal"):
                 self.waiting = None
                 self.stop_reading()
+                if agent is None:
+                    self.agent_left("The agent's voice was turned off, so nothing was sent.", TURNED_OFF)
+                else:
+                    self.agent_left("The voice was switched to another agent, so nothing was sent.", SWITCHED)
                 self.next_check = time.monotonic() + AGENT_CHECK
                 agent_voice.take_presses(None)  # Also any from before this window was ready
             if agent is None and self.worker is not None and self.close_by is None:
@@ -539,17 +665,16 @@ class App:
                 agent_voice.show_window(0)
             self.agent = agent
             self.agent_name.set(f"{agent['name']} ({agent['terminal']})" if agent else "Off")
-        for name in agent_voice.take_presses(agent["terminal"] if agent and self.close_by is None else None):
-            self.controls[name].invoke()  # Does nothing if the button is disabled
-            if name == "start" and self.worker is None:
-                agent_voice.show_window(0)  # A key is missing, and Settings says so
+            self.show_talk()
+        for name in agent_voice.take_presses(agent["terminal"] if agent and self.close_by is None else None,
+                                             self.talk and self.talk.started):
+            self.press_from_herdr(name)
         reply = agent_voice.take_replies(agent and agent["terminal"])
         if agent is not None and reply is not None:
             self.waiting = reply
             self.read_next()
         try:
-            agent_voice.publish_controls(
-                {name: button.instate(["!disabled"]) for name, button in self.controls.items()} if agent else None)
+            agent_voice.publish_controls(self.button_states() if agent else None)
         except OSError:
             pass  # Tried again next time
         if agent is not None and not self.checking and time.monotonic() >= self.next_check:
@@ -566,14 +691,15 @@ class App:
             self.events.put(("agent_checked", gone))
 
     def read_next(self):
-        """Read the newest waiting agent reply, unless a call or another reading is on."""
-        if self.waiting is None or self.worker is not None or self.reading is not None or self.close_by is not None:
+        """Read the newest waiting agent reply, unless a call, a message or another reading is on."""
+        if (self.waiting is None or self.worker is not None or self.talk is not None or self.reading is not None
+                or self.close_by is not None):
             return
         self.agent_reply, self.waiting = self.waiting, None
-        self.reply.configure(state="normal")
-        self.reply.delete("1.0", "end")
-        self.reply.insert("end", self.agent_reply)
-        self.reply.configure(state="disabled")
+        # Words that weren't sent stay above it to copy, with the reason, since the status line moves on
+        self.show_text("\n\n".join(filter(None, [self.unsent_reason, self.unsent, self.agent_reply])))
+        if not self.unsent:
+            self.unsent_reason = ""
         self.show_reading(False)
         text = agent_voice.speech_text(self.agent_reply)
         key = self.eleven_key_in_use()
@@ -592,6 +718,12 @@ class App:
         self.show_reading(True)
         self.status.set("Reading the agent's reply…")
         self.reading.thread.start()
+
+    def show_text(self, text):
+        self.reply.configure(state="normal")
+        self.reply.delete("1.0", "end")
+        self.reply.insert("end", text)
+        self.reply.configure(state="disabled")
 
     def stop_reading(self):
         """Silence the reading now. Its thread finishes shortly after and then sends "ended"."""
@@ -648,6 +780,13 @@ class App:
                     continue
                 if reading.stop.is_set():
                     continue
+            if name == "talk":
+                talk, (name, value) = value
+                if talk is not self.talk:
+                    continue  # A canceled one that finished later
+                if name not in ("device", "microphone", "meter"):
+                    self.talk_event(name, value)
+                    continue
             if name == "status":
                 self.status.set(value)
             elif name == "reconnecting":
@@ -661,7 +800,7 @@ class App:
                 self.mic_status.set(
                     "Mic active" if value else "Waiting for mic audio" if value is None else "Mic disconnected · retrying"
                 )
-                self.mic_button.configure(state="normal")
+                self.mic_button.configure(state="normal" if self.talk is None else "disabled")
                 if not value:
                     self.meter["value"] = 0
             elif name == "speaker":
@@ -680,7 +819,9 @@ class App:
             elif name == "agent_checked":
                 self.checking = False
                 self.next_check = time.monotonic() + AGENT_CHECK
-                if value and self.worker is None:
+                if value and self.talk is not None:
+                    self.agent_left("The agent is no longer running, so nothing was sent.", GONE)
+                elif value and self.worker is None:
                     self.status.set("The agent is no longer running, so its voice is off.")
             elif name == "memory":
                 self.memory_note.set(value)
@@ -707,6 +848,7 @@ class App:
                 self.mic_status.set("Mic idle")
                 self.speaker_status.set("Speaker idle")
                 self.meter["value"] = 0
+                self.show_talk()
                 if self.stop.is_set():
                     self.status.set("Call ended")
                 self.read_next()
@@ -716,11 +858,14 @@ class App:
         if self.close_by is None:
             self.close_by = time.monotonic() + CLOSE_TIMEOUT
         self.stop.set()
+        if self.talk is not None:
+            self.talk.cancel()
         self.stop_reading()
         if self.worker is not None:
             self.status.set("Stopping…")
             self.root.after(50, self.close)
-        elif self.reading is not None and time.monotonic() < self.close_by:
+        elif time.monotonic() < self.close_by and (
+                self.reading is not None or self.talk is not None and not self.talk.microphone_off.is_set()):
             self.root.after(50, self.close)
         else:
             self.root.destroy()

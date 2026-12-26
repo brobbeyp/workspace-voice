@@ -203,6 +203,8 @@ class App:
         self.cut_button.pack(side="left")
         self.replay_button = ttk.Button(controls, text="Replay reply", command=self.replay, state="disabled")
         self.replay_button.pack(side="left", padx=5)
+        self.controls = {"start": self.start_button, "stop": self.stop_button,  # Also pressed from Herdr
+                         "interrupt": self.cut_button, "replay": self.replay_button}
         self.meter = ttk.Progressbar(controls, maximum=1, length=110)
         self.meter.pack(side="right")
         ttk.Label(controls, textvariable=self.mic_status).pack(side="right", padx=5)
@@ -519,7 +521,7 @@ class App:
             self.read_next()
 
     def watch_agent(self):
-        """Follow the agent chosen in Herdr and pick up its replies."""
+        """Follow the agent chosen in Herdr, and pick up its replies and the buttons pressed there."""
         self.root.after(AGENT_POLL, self.watch_agent)
         try:
             agent = agent_voice.read_agent()
@@ -530,15 +532,23 @@ class App:
                 self.waiting = None
                 self.stop_reading()
                 self.next_check = time.monotonic() + AGENT_CHECK
+                agent_voice.take_presses(None)  # Also any from before this window was ready
             self.agent = agent
             self.agent_name.set(f"{agent['name']} ({agent['terminal']})" if agent else "Off")
+        for name in agent_voice.take_presses(agent["terminal"] if agent and self.close_by is None else None):
+            self.controls[name].invoke()  # Does nothing if the button is disabled
+            if name == "start" and self.worker is None:
+                agent_voice.show_window(0)  # A key is missing, and Settings says so
         reply = agent_voice.take_replies(agent and agent["terminal"])
-        if agent is None:
-            return
-        if reply is not None:
+        if agent is not None and reply is not None:
             self.waiting = reply
             self.read_next()
-        if not self.checking and time.monotonic() >= self.next_check:
+        try:
+            agent_voice.publish_controls(
+                {name: button.instate(["!disabled"]) for name, button in self.controls.items()} if agent else None)
+        except OSError:
+            pass  # Tried again next time
+        if agent is not None and not self.checking and time.monotonic() >= self.next_check:
             self.checking = True
             threading.Thread(target=self.check_agent, args=(agent["terminal"],), daemon=True).start()
 

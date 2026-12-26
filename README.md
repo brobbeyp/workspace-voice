@@ -58,8 +58,9 @@ Click the speaker button on a Claude Code pane in Herdr to have that agent's rep
 - Code blocks, tables and web addresses are skipped. Long replies are read in full, as in calls; click Interrupt to stop.
 - Replies that arrive during a call wait until it ends. Only the newest waiting reply is read.
 - **Interrupt** stops a reading and **Replay reply** repeats the last one.
+- While an agent is on, its pane also has **Start call**, **Stop call**, **Interrupt** and **Replay reply** buttons. They press the same buttons in the app, so they are dimmed when those are. **Start call** turns on the microphone, as in the app. A press the app can't act on within 5 seconds is dropped.
 
-The Claude Code Stop hook (`speak.ps1`) passes replies to the app through `%LOCALAPPDATA%\WorkspaceVoice\agent-voice`, where each is deleted as soon as it is read.
+The Claude Code Stop hook (`speak.ps1`) passes replies to the app through `%LOCALAPPDATA%\WorkspaceVoice\agent-voice`, where each is deleted as soon as it is read. The buttons in Herdr use the same folder.
 
 ### Alternative: Encrypted Settings File
 If environment variables are not set, the system will fall back to encrypted settings stored in:

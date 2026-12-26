@@ -55,7 +55,8 @@ class AgentVoiceTest(unittest.TestCase):
         self.mutex = rf"Local\WorkspaceVoiceTest-{uuid4().hex}"
         self.environment = {**os.environ, "LOCALAPPDATA": str(self.local), "WORKSPACE_VOICE_MUTEX": self.mutex}
         for change in (patch("agent_voice.FOLDER", self.folder), patch("agent_voice.MUTEX", self.mutex),
-                       patch("agent_voice.start_app"), patch("agent_voice.list_terminals", side_effect=OSError)):
+                       patch("agent_voice.start_app"), patch("agent_voice.list_terminals", side_effect=OSError),
+                       patch("agent_voice.show_window")):  # It would find the real app's window
             change.start()
             self.addCleanup(change.stop)
 
@@ -67,6 +68,23 @@ class AgentVoiceTest(unittest.TestCase):
 
     def replies(self):
         return list(self.folder.glob("reply-*"))
+
+    def press(self, button, terminal="t4", age=0.0):
+        """Leave a press as Herdr would, whether or not the agent is on."""
+        agent_voice.write(self.folder / f"press-{uuid4().hex}.json",
+                          {"terminal": terminal, "button": button, "time": time.time() - age})
+
+    def presses(self):
+        return list(self.folder.glob("press-*"))
+
+    def controls(self):
+        """Return the names of the buttons that Herdr shows as working, or None without the file."""
+        try:
+            controls = json.loads((self.folder / "controls.json").read_bytes())
+        except FileNotFoundError:
+            return None
+        self.assertEqual(list(controls), ["start", "stop", "interrupt", "replay"])
+        return [name for name, enabled in controls.items() if enabled is True]
 
 
 class SpeechTextTests(unittest.TestCase):
@@ -138,8 +156,14 @@ class SelectionTests(AgentVoiceTest):
         self.assertEqual(agent_voice.read_agent(), {"terminal": "t1b", "name": "t1b"})
         self.assertFalse(agent_voice.turn_off("t4"))
         self.assertIsNotNone(agent_voice.read_agent())
+        self.press("start")
+        agent_voice.publish_controls({"start": True})
+        agent_voice.turn_on("t5", "")
+        self.assertEqual([path.name for path in self.folder.iterdir()], ["agent.json"])
+        self.press("start", "t5")
         self.reply("old")
-        self.assertEqual(agent_voice.main(["toggle", "t1b", ""]), 0)
+        agent_voice.publish_controls({"start": True})
+        self.assertEqual(agent_voice.main(["toggle", "t5", ""]), 0)
         self.assertEqual(list(self.folder.iterdir()), [])
         agent_voice.start_app.assert_called_once()
 
@@ -209,6 +233,44 @@ class SelectionTests(AgentVoiceTest):
                 self.assertFalse(agent_voice.agent_gone("t4"))
 
 
+class PressTests(AgentVoiceTest):
+    def test_press_needs_a_running_app_and_the_agent_that_is_on(self):
+        agent_voice.turn_on("t4", "Lead")
+        with patch("sys.stderr"):
+            self.assertEqual(agent_voice.main(["press", "start", "t4"]), 1)  # The app isn't running
+            with patch("agent_voice.app_running", return_value=True):
+                for arguments in (["press", "start", "t5"], ["press", "close", "t4"], ["press", "start"], ["press"]):
+                    self.assertEqual(agent_voice.main(arguments), 1, arguments)
+                self.assertEqual(self.presses(), [])
+                self.assertEqual(agent_voice.main(["press", "start", "t4"]), 0)
+                self.assertEqual(agent_voice.take_presses("t4"), ["start"])
+                agent_voice.turn_off()
+                self.assertEqual(agent_voice.main(["press", "start", "t4"]), 1)
+        self.assertEqual(self.presses(), [])
+
+    def test_a_press_counts_from_the_click_not_from_when_it_was_written(self):
+        agent_voice.turn_on("t4", "Lead")
+
+        def slow():
+            clock.return_value += 6  # Such as a wait for the lock
+            return True
+
+        with patch("agent_voice.time.time", return_value=1000.0) as clock, patch("agent_voice.app_running", slow):
+            agent_voice.press("start", "t4")
+            self.assertEqual(agent_voice.take_presses("t4"), [])
+
+    def test_presses_are_taken_once_in_the_order_pressed(self):
+        for button, age in (("replay", 1), ("start", 3), ("stop", 2), ("interrupt", 4.5)):
+            self.press(button, age=age)
+        self.assertEqual(agent_voice.take_presses("t4"), ["interrupt", "start", "stop", "replay"])
+        self.assertEqual((self.presses(), agent_voice.take_presses("t4")), ([], []))
+        self.press("start")
+        path, = self.presses()
+        with open(path):  # It can't be deleted yet
+            self.assertEqual(agent_voice.take_presses("t4"), [])
+        self.assertEqual(agent_voice.take_presses("t4"), ["start"])
+
+
 class SingleInstanceTests(AgentVoiceTest):
     HOLD = """
         import sys, agent_voice
@@ -230,12 +292,13 @@ class SingleInstanceTests(AgentVoiceTest):
             self.assertIsNone(agent_voice.read_agent())
             agent_voice.turn_on("t4", "Lead")
             agent_voice.start_app.assert_not_called()
+            self.assertEqual(agent_voice.main(["press", "start", "t4"]), 0)
             # A crashed app must not block the next one, which starts off
             started[answers.index("True")].kill()
             started[answers.index("True")].wait()
             self.assertFalse(agent_voice.app_running())
             self.assertTrue(agent_voice.open_app(keep_agent=False))
-            self.assertIsNone(agent_voice.read_agent())
+            self.assertEqual(list(self.folder.iterdir()), [])
         finally:
             agent_voice.close_app()
             for process in started:
@@ -365,6 +428,8 @@ class WindowTests(AgentVoiceTest):
             os.environ.pop(name, None)
         self.root = tk.Tk()
         self.root.withdraw()
+        self.problems = []
+        self.root.report_callback_exception = lambda kind, error, trace: self.problems.append(repr(error))
         self.addCleanup(self.close)
         self.app = App(self.root, [], [], {})
         agent_voice.turn_on("t4", "Lead")
@@ -381,6 +446,7 @@ class WindowTests(AgentVoiceTest):
             pass  # The test closed it
         del self.app, self.root
         gc.collect()  # Tk objects freed by a later test's thread would stall it
+        self.assertEqual(self.problems, [])
 
     def wait(self, condition, timeout=4):
         deadline = time.monotonic() + timeout
@@ -526,6 +592,137 @@ class WindowTests(AgentVoiceTest):
             with patch("agent_voice.list_terminals", return_value=b'{"terminals": []}'):
                 self.wait(lambda: self.app.agent_name.get() == "Off")
         self.assertIsNone(agent_voice.read_agent())
+
+    def fake_calls(self):
+        """Replace calls with ones that only wait for Stop. Returns the list that each one is added to."""
+        calls = []
+
+        def run(config):
+            calls.append(config)
+            self.app.stop.wait(5)
+            self.app.events.put(("ended", None))
+
+        self.app.run = run
+        return calls
+
+    def test_presses_in_herdr_reach_their_buttons(self):
+        calls = self.fake_calls()
+        self.wait(lambda: self.controls() == ["start"])
+        self.press("stop")  # Disabled, so these do nothing
+        self.press("interrupt")
+        self.press("replay")
+        self.wait(lambda: not self.presses())
+        self.assertEqual(self.app.status.get(), "Ready to start")
+        self.press("start")
+        self.wait(lambda: calls and self.controls() == ["stop", "interrupt"])
+        self.press("start")
+        self.press("interrupt")
+        self.wait(lambda: not self.presses())
+        self.assertEqual(self.app.commands.get_nowait(), ("interrupt", None))
+        self.press("stop")
+        self.wait(lambda: self.app.worker is None and self.controls() == ["start"])
+        self.settle(0.3)
+        self.assertEqual(len(calls), 1)
+        self.read("One.")
+        self.wait(lambda: self.controls() == ["start", "interrupt"])
+        self.press("interrupt")
+        self.wait(lambda: self.app.reading is None and self.controls() == ["start", "replay"])
+        self.press("replay")
+        self.wait(lambda: len(self.spoken) == 2 and self.controls() == ["start", "interrupt"])
+        agent_voice.show_window.assert_not_called()
+
+    def test_presses_that_waited_together_leave_no_second_call(self):
+        calls = self.fake_calls()
+        for button, age in (("start", 1), ("stop", 2), ("start", 3), ("start", 4)):
+            self.press(button, age=age)
+        self.wait(lambda: calls and self.app.worker is None)
+        self.settle(0.3)
+        self.assertEqual((len(calls), self.presses()), (1, []))
+
+    def test_start_is_dropped_when_late_or_not_from_this_agent(self):
+        calls = self.fake_calls()
+        self.press("start", age=5.5)
+        self.press("start", age=-60)
+        self.press("start", terminal="t5")
+        self.press("start", terminal=None)
+        self.press("Start")
+        now = time.time()
+        for damaged in ("", "{", "[]", "null", '"start"', '{"button": "start", "terminal": "t4"}',
+                        '{"button": "start", "terminal": "t4", "time": "now"}',
+                        '{"button": "start", "terminal": "t4", "time": NaN}',
+                        f'{{"button": ["start"], "terminal": "t4", "time": {now}}}', f'{{"button": "start", "time": {now}}}'):
+            (self.folder / f"press-{uuid4().hex}.json").write_text(damaged)
+        partial = self.folder / "press-1.tmp"
+        partial.write_text(json.dumps({"button": "start", "terminal": "t4", "time": now}))
+        self.wait(lambda: self.presses() == [partial])
+        self.settle(0.3)
+        self.assertEqual(calls, [])
+
+    def test_start_is_dropped_at_startup_and_when_switching_or_off(self):
+        calls = self.fake_calls()
+        started = []
+        window = tk.Toplevel(self.root)
+        window.withdraw()
+        app = App(window, [], [], {})
+        app.run = started.append
+        self.press("start")  # From before the window was ready
+        app.watch_agent()
+        self.assertEqual((app.agent["terminal"], app.worker, started, self.presses()), ("t4", None, [], []))
+        window.destroy()
+        agent_voice.turn_on("t5", "Other")
+        self.press("start", "t5")  # Before the app saw the switch
+        self.wait(lambda: self.app.agent["terminal"] == "t5")
+        self.assertEqual(self.presses(), [])
+        agent_voice.turn_off()
+        self.press("start", "t5")
+        self.wait(lambda: self.app.agent is None and not self.presses())
+        self.press("start", "t5")
+        self.press("start", None)
+        self.wait(lambda: not self.presses())
+        self.settle(0.3)
+        self.assertEqual(calls, [])
+
+    def test_start_is_dropped_while_closing(self):
+        calls = self.fake_calls()
+        self.stuck = True
+        self.read("One.")
+        with patch("app.CLOSE_TIMEOUT", 0.6):
+            self.press("start")
+            self.closing_time()
+        self.assertEqual((calls, self.app.worker, self.presses()), ([], None, []))
+
+    def test_start_without_a_key_shows_the_window(self):
+        calls = self.fake_calls()
+        self.app.saved["openai_key"] = ""
+        self.press("start")
+        self.wait(lambda: agent_voice.show_window.called)
+        agent_voice.show_window.assert_called_once_with(0)
+        self.assertEqual(self.app.tabs.select(), str(self.app.settings_tab))
+        self.assertIn("Enter both API keys", self.app.settings_status.get())
+        self.assertEqual((calls, self.app.worker, self.controls()), ([], None, ["start"]))
+
+    def test_controls_are_written_on_change_and_again_after_a_switch(self):
+        path = self.folder / "controls.json"
+        self.wait(lambda: self.controls() == ["start"])
+        written = path.stat().st_mtime_ns
+        self.settle()
+        self.assertEqual(path.stat().st_mtime_ns, written)
+        agent_voice.turn_off()
+        agent_voice.turn_on("t4", "Lead")  # Too quick for the app to see
+        self.assertIsNone(self.controls())
+        self.wait(lambda: self.controls() == ["start"])
+        agent_voice.turn_on("t5", "Other")
+        self.assertIsNone(self.controls())
+        self.wait(lambda: self.controls() == ["start"])
+        agent_voice.turn_off()
+        path.write_text("{}")  # The app was writing it at that moment
+        self.wait(lambda: not path.exists())
+        with patch("agent_voice.write", side_effect=PermissionError):
+            agent_voice.publish_controls(None)
+            (self.folder / "agent.json").write_text('{"terminal": "t4", "name": "Lead"}')
+            self.wait(lambda: self.app.agent)
+            self.settle(0.3)
+        self.wait(lambda: self.controls() == ["start"])
 
     def closing_time(self):
         """Close the window and return how long it stayed open."""

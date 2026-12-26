@@ -36,12 +36,12 @@ COMMAND_MARKS = "/!#@$ "  # Agents treat a message starting with one of these as
 
 # What the window says. {} is the agent's name.
 NOTHING_HEARD = "Nothing was heard, so nothing was sent."
-LIMIT_REACHED = "The 5 minute limit was reached, so your words were not sent. They are above to copy."
-TURNED_OFF = "The agent's voice was turned off, so your words were not sent. They are above to copy."
-SWITCHED = "The voice was switched to another agent, so your words were not sent. They are above to copy."
-BLOCKED = "{} is waiting for a permission or an answer, so your words were not sent. They are above to copy."
-GONE = "{} is no longer running, so your words were not sent. They are above to copy."
-NOT_CONFIRMED = "Herdr could not confirm that {} is ready, so your words were not sent. They are above to copy."
+LIMIT_REACHED = "The 5 minute limit was reached, so your words were not sent. They are in the text box to copy."
+TURNED_OFF = "The agent's voice was turned off, so your words were not sent. They are in the text box to copy."
+SWITCHED = "The voice was switched to another agent, so your words were not sent. They are in the text box to copy."
+BLOCKED = "{} is waiting for a permission or an answer, so your words were not sent. They are in the text box to copy."
+GONE = "{} is no longer running, so your words were not sent. They are in the text box to copy."
+NOT_CONFIRMED = "Herdr could not confirm that {} is ready, so your words were not sent. They are in the text box to copy."
 UNCLEAR = "Your words may or may not have reached {}. Look at its pane before sending them again."
 NOT_SUBMITTED = "Your words were typed for {} but may not have been submitted. Look at its pane."
 SENT = "Sent to {}. Waiting for its reply…"
@@ -151,8 +151,8 @@ class Talk:
             return
         lost = threading.Event()
         stream = None
-        self.put("device", ("input", device_label(sd, None, self.microphone, "input")))
         try:
+            self.put("device", ("input", device_label(sd, None, self.microphone, "input")))
             stream = sd.RawInputStream(
                 device=resolve_device(sd, None, self.microphone, "input"), samplerate=RATE, channels=1, dtype="int16",
                 blocksize=BLOCK, callback=self.capture, finished_callback=lost.set,
@@ -170,7 +170,9 @@ class Talk:
                 if now - started >= RECORDING_LIMIT:
                     self.hold(LIMIT_REACHED)
                     self.finish()
-        except (sd.PortAudioError, ValueError) as error:
+        except TalkProblem:
+            raise
+        except Exception as error:  # Whatever a sound driver raises
             LOG.warning("Talk microphone failed: %s", failure_details(error))
             raise TalkProblem("The microphone could not be used, so nothing was sent. Check it in Settings.") from error
         finally:

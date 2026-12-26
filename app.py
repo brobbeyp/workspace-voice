@@ -24,7 +24,10 @@ from voice import (SPEECH_MODEL, ConversationDisconnected, VoiceListError, Voice
 AGENT_POLL = 200  # Milliseconds between looks for a new agent reply
 AGENT_CHECK = 10  # Seconds between checks that the agent is still there
 SPEAKER_TAIL = 0.5  # Seconds the speakers stay open to play what the sound driver still holds
+DOUBLE_CLICK = 0.5  # Seconds after a message ends in which a click on Talk is still meant for Send
 CLOSE_TIMEOUT = 3  # Longest the window or a new call waits for a cut reading to end
+
+AGENT_ENDED = "The agent is no longer running, so nothing was sent."
 
 
 class Reading:
@@ -137,8 +140,11 @@ class App:
         self.talk = None  # The message being recorded, turned into text or sent
         self.unsent = ""  # The words of the last message, if it wasn't sent
         self.unsent_reason = ""
+        self.unsent_for = None  # The terminal they were meant for
+        self.talk_ended = float("-inf")
         self.next_check = 0.0
         self.checking = False
+        self.ended_agent = None  # The terminal whose voice goes off because its agent ended
         self.close_by = None
         self.memory = MemoryStore()
         self.memory_note = tk.StringVar()
@@ -537,10 +543,10 @@ class App:
         return self.agent is not None and self.worker is None and self.talk is None and self.close_by is None
 
     def press_talk(self):
-        if self.talk is None:
-            self.start_talk()
-        else:
+        if self.talk is not None:
             self.send_talk()
+        elif time.monotonic() - self.talk_ended >= DOUBLE_CLICK:
+            self.start_talk()
 
     def start_talk(self):
         """Listen to the microphone for the agent that is on."""
@@ -595,13 +601,14 @@ class App:
                 if words:
                     self.show_text(f"You: {words}" if sent else words)
                 if not sent:
-                    self.unsent, self.unsent_reason = words, status
+                    self.unsent, self.unsent_reason, self.unsent_for = words, status, self.talk.terminal
             self.end_talk()
             return
         self.show_talk()
 
     def end_talk(self):
         self.talk = None
+        self.talk_ended = time.monotonic()
         self.show_microphone_off()
         self.start_button.configure(state="normal")
         self.cut_button.configure(state="disabled")
@@ -653,10 +660,15 @@ class App:
             if (agent or {}).get("terminal") != (self.agent or {}).get("terminal"):
                 self.waiting = None
                 self.stop_reading()
-                if agent is None:
+                if agent is not None and agent["terminal"] != self.unsent_for:
+                    self.unsent = self.unsent_reason = ""  # Not above another agent's replies
+                if agent is None and self.ended_agent == self.agent["terminal"]:
+                    self.agent_left(AGENT_ENDED, GONE)
+                elif agent is None:
                     self.agent_left("The agent's voice was turned off, so nothing was sent.", TURNED_OFF)
                 else:
                     self.agent_left("The voice was switched to another agent, so nothing was sent.", SWITCHED)
+                self.ended_agent = None
                 self.next_check = time.monotonic() + AGENT_CHECK
                 agent_voice.take_presses(None)  # Also any from before this window was ready
             if agent is None and self.worker is not None and self.close_by is None:
@@ -666,8 +678,9 @@ class App:
             self.agent = agent
             self.agent_name.set(f"{agent['name']} ({agent['terminal']})" if agent else "Off")
             self.show_talk()
+        recording_since = self.talk.started if self.talk is not None and self.talk.phase == "recording" else None
         for name in agent_voice.take_presses(agent["terminal"] if agent and self.close_by is None else None,
-                                             self.talk and self.talk.started):
+                                             recording_since):
             self.press_from_herdr(name)
         reply = agent_voice.take_replies(agent and agent["terminal"])
         if agent is not None and reply is not None:
@@ -684,7 +697,11 @@ class App:
     def check_agent(self, terminal):
         gone = False
         try:
-            gone = agent_voice.agent_gone(terminal) and agent_voice.turn_off(terminal)
+            if agent_voice.agent_gone(terminal):
+                self.ended_agent = terminal  # First, because the window may see that it is off before the event below
+                gone = agent_voice.turn_off(terminal)
+                if not gone:
+                    self.ended_agent = None
         except OSError as error:
             log_exception("Agent check", error)
         finally:
@@ -820,7 +837,7 @@ class App:
                 self.checking = False
                 self.next_check = time.monotonic() + AGENT_CHECK
                 if value and self.talk is not None:
-                    self.agent_left("The agent is no longer running, so nothing was sent.", GONE)
+                    self.agent_left(AGENT_ENDED, GONE)
                 elif value and self.worker is None:
                     self.status.set("The agent is no longer running, so its voice is off.")
             elif name == "memory":

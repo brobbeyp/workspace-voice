@@ -288,6 +288,14 @@ class PressTests(AgentVoiceTest):
         for button, age in (("talk", 1), ("talk", 5.5), ("send", 60), ("send", 90), ("send", -60)):
             self.press(button, age=age)
         self.assertEqual(agent_voice.take_presses("t4", time.time() - 70), ["send", "talk"])
+        for age in (90, 60, 3):
+            self.press("interrupt", age=age)
+        self.assertEqual(agent_voice.take_presses("t4", time.time() - 70), ["interrupt", "interrupt"])
+        self.press("interrupt", age=3)  # Pressed just before the app started recording
+        self.press("interrupt", age=60)
+        self.assertEqual(agent_voice.take_presses("t4", time.time() - 1), ["interrupt"])
+        self.press("interrupt", age=5.5)
+        self.assertEqual(agent_voice.take_presses("t4"), [])  # Not recording
         self.press("send")
         self.assertEqual(agent_voice.take_presses("t4"), [])  # Not recording
         self.press("start")
@@ -447,6 +455,7 @@ class WindowTests(AgentVoiceTest):
             patch("sounddevice.RawInputStream", side_effect=AssertionError("microphone opened")),
             patch("websockets.asyncio.client.connect", side_effect=AssertionError("network used")),
             patch("urllib.request.urlopen", side_effect=AssertionError("network used")),
+            patch("talk.subprocess.Popen", side_effect=AssertionError("program started")),  # Such as the real hc
             patch.dict(os.environ),
         ):
             change.start()

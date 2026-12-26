@@ -258,18 +258,20 @@ def press(button, terminal, clicked=None):
 def take_presses(terminal, recording_since=None):
     """Delete every waiting press and return this terminal's recent ones in order. None only deletes them.
 
-    The microphone is on until Send is pressed, so that one is good at any age if it belongs to this recording.
+    recording_since is when the recording that is on started. The microphone stays on until Send or Interrupt,
+    so while recording those are good at any age if they were pressed after it started.
     """
     now = time.time()
     presses = []
     for waiting in take("press-*.json"):
         with contextlib.suppress(KeyError, TypeError):
             # One from the future is as suspect as an old one: the clock was changed. A second allows for its steps.
-            if (terminal is not None and waiting["terminal"] == terminal and waiting["button"] in BUTTONS
-                    and -1 <= now - waiting["time"]
-                    and (recording_since is not None and waiting["time"] >= recording_since
-                         if waiting["button"] == "send" else now - waiting["time"] <= PRESS_LIMIT)):
-                presses.append((waiting["time"], waiting["button"]))
+            button, age = waiting["button"], now - waiting["time"]
+            ends_recording = (button in ("send", "interrupt") and recording_since is not None
+                              and waiting["time"] >= recording_since)
+            if (terminal is not None and waiting["terminal"] == terminal and button in BUTTONS and age >= -1
+                    and (ends_recording or button != "send" and age <= PRESS_LIMIT)):
+                presses.append((waiting["time"], button))
     return [button for _, button in sorted(presses)]
 
 

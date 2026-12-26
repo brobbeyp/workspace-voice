@@ -23,7 +23,7 @@ os.environ.pop("OPENAI_API_KEY", None)
 os.environ.pop("ELEVEN_LABS_API_KEY", None)
 
 import agent_voice
-from app import App
+from app import App, DOUBLE_CLICK
 import talk
 import test_agent_voice
 
@@ -61,6 +61,9 @@ class TalkWindowTest(test_agent_voice.WindowTests):
         self.sending.set()
         self.listing = threading.Event()  # Lets hc ls answer
         self.listing.set()
+        self.closing = threading.Event()  # Lets the microphone close
+        self.closing.set()
+        self.locked = []  # Whether nobody could switch agents, at the start of each hc send
         self.status = "idle"
         self.program = "claude-code"
         self.log = io.StringIO()
@@ -85,6 +88,7 @@ class TalkWindowTest(test_agent_voice.WindowTests):
                     time.sleep(0.002)  # Faster than real time
 
             def close():
+                test.closing.wait(10)
                 stream.closed = True
                 thread.join()
 
@@ -103,6 +107,9 @@ class TalkWindowTest(test_agent_voice.WindowTests):
 
         def popen(arguments, **options):
             test.sends.append((arguments, options))
+            other = threading.Thread(target=lambda: test.locked.append(not test.lock_is_free()))
+            other.start()  # The thread holding the lock could take it again
+            other.join()
             code, output = test.send_result
             if isinstance(code, Exception) and not isinstance(code, subprocess.TimeoutExpired):
                 raise code
@@ -129,15 +136,22 @@ class TalkWindowTest(test_agent_voice.WindowTests):
                 del found["status"]
             return json.dumps({"terminals": [found, {**found, "address": "t5", "status": "idle"}]}).encode()
 
-        for change in (patch("sounddevice.RawInputStream", side_effect=microphone), patch("urllib.request.urlopen", urlopen),
+        for change in (patch("app.DOUBLE_CLICK", 0),  # So a test can talk again at once
+                       patch("sounddevice.RawInputStream", side_effect=microphone), patch("urllib.request.urlopen", urlopen),
                        patch("talk.subprocess.Popen", popen), patch("agent_voice.list_terminals", terminals),
                        patch("agent_voice.hc_program", lambda: "hc.exe"),
                        patch.dict(os.environ, {"HC_TERMINAL": "t9", "hc_session": "x", "OTHER": "kept"})):
             change.start()
             self.addCleanup(change.stop)
 
+    def lock_is_free(self):
+        handle = agent_voice.own_mutex(agent_voice.MUTEX + "-state")
+        if handle:
+            agent_voice.free_mutex(handle)
+        return bool(handle)
+
     def let_go(self):
-        for event in (self.answering, self.sending, self.listing):
+        for event in (self.answering, self.sending, self.listing, self.closing):
             event.set()
 
     def close(self):
@@ -206,6 +220,8 @@ class SendingTests(TalkWindowTest):
         self.assertEqual(arguments, ["hc.exe", "send", "--", "t4", "Hello there."])
         self.assertEqual([name for name in options["env"] if name.upper().startswith("HC_")], [])
         self.assertEqual(options["env"]["OTHER"], "kept")
+        self.assertEqual(self.locked, [True])
+        self.assertTrue(self.lock_is_free())
         self.assertEqual(self.shown(), "You: Hello there.")
         self.assertEqual(self.app.status.get(), "Sent to Lead. Waiting for its reply…")
         options = self.microphones[0].options
@@ -240,6 +256,7 @@ class SendingTests(TalkWindowTest):
             self.say()
             self.assertIn(reason, self.app.status.get())
             self.assertIn("Lead", self.app.status.get())
+            self.assertIn("in the text box", self.app.status.get())
             self.assertEqual(self.shown(), "Hello there.")
         self.assertEqual(self.sends, [])
 
@@ -289,6 +306,20 @@ class CancelTests(TalkWindowTest):
         self.settle(0.2)
         self.assertEqual((self.transcriptions, self.sends, self.shown()), ([], [], ""))
         self.assertEqual(self.app.status.get(), "Canceled. Nothing was sent.")
+
+    def test_talk_waits_until_the_canceled_microphone_is_off(self):
+        self.closing.clear()
+        self.start_talking()
+        self.app.cut_button.invoke()
+        self.settle(0.2)
+        self.assertEqual(self.talk_buttons(), ("xxxxx", "Talk to agent"))
+        self.app.start_talk()
+        self.app.start()
+        self.settle(0.1)
+        self.assertEqual((len(self.microphones), self.app.worker), (1, None))
+        self.closing.set()
+        self.over()
+        self.assertEqual(self.talk_buttons(), ("oxxxo", "Talk to agent"))
 
     def test_a_late_result_never_affects_a_newer_message(self):
         self.answers = ["Hello old.", "Hello new."]
@@ -361,8 +392,25 @@ class AgentChangeTests(TalkWindowTest):
             self.program = "pwsh.exe"
             self.app.next_check = 0
             self.over()
-        self.assertIn("nothing was sent", self.app.status.get())
+        self.assertEqual(self.app.status.get(), "The agent is no longer running, so nothing was sent.")
         self.assertEqual((self.transcriptions, self.sends), ([], []))
+
+    def test_the_reason_is_right_when_the_window_sees_it_go_off_first(self):
+        self.start_talking()
+        self.program = "pwsh.exe"
+        self.app.check_agent("t4")  # Its event waits while the window looks at the agent
+        self.app.watch_agent()
+        self.assertEqual(self.app.status.get(), "The agent is no longer running, so nothing was sent.")
+        self.over()
+        self.settle(0.1)
+        self.assertEqual(self.app.status.get(), "The agent is no longer running, so nothing was sent.")
+        self.program = "claude-code"  # The next one is turned off by hand
+        agent_voice.turn_on("t4", "Lead")
+        self.wait(lambda: self.app.agent)
+        self.start_talking()
+        agent_voice.turn_off()
+        self.over()
+        self.assertIn("turned off", self.app.status.get())
 
     def test_while_becoming_text(self):
         for reason, change in self.CHANGES:
@@ -449,6 +497,36 @@ class RecordingTests(TalkWindowTest):
         self.assertEqual((self.transcriptions, self.sends), ([], []))
         self.assertEqual(self.talk_buttons(), ("oxxxo", "Talk to agent"))
 
+    def test_any_error_while_opening_the_microphone_is_explained(self):
+        def fail(*arguments, **options):
+            raise RuntimeError("Private")
+
+        broken = SimpleNamespace(active=True, start=fail, close=lambda: None)
+        for change in (patch("talk.device_label", fail), patch("talk.resolve_device", fail),
+                       patch("sounddevice.RawInputStream", fail), patch("sounddevice.RawInputStream", lambda **o: broken)):
+            with change:
+                self.app.start_talk()
+                self.over()
+            self.assertEqual(self.app.status.get(), "The microphone could not be used, so nothing was sent. Check it in Settings.")
+        self.assertEqual((self.microphones, self.transcriptions), ([], []))
+
+    def test_a_double_click_on_send_does_not_start_another(self):
+        self.assertEqual(DOUBLE_CLICK, 0.5)
+        self.frame = QUIET  # So that it is over at once
+        with patch("app.DOUBLE_CLICK", DOUBLE_CLICK):
+            self.start_talking()
+            self.app.talk_button.invoke()
+            self.over()
+            self.app.talk_button.invoke()
+            self.assertIsNone(self.app.talk)
+            self.app.start_talk()  # From Herdr, where Send is separate
+            self.assertIsNotNone(self.app.talk)
+            self.app.interrupt()
+            self.over()
+            self.settle(0.6)
+            self.app.talk_button.invoke()
+            self.assertIsNotNone(self.app.talk)
+
     def test_a_reading_is_cut_before_the_microphone_opens(self):
         self.read("One.")
         reading = self.app.reading
@@ -466,6 +544,13 @@ class RecordingTests(TalkWindowTest):
         self.app.interrupt()
         self.over()
         self.assertEqual(self.microphones, [])
+
+    def test_talk_does_nothing_while_the_window_closes(self):
+        self.assertTrue(self.app.can_talk())
+        self.app.close_by = time.monotonic() + 3
+        self.app.start_talk()
+        self.assertIsNone(self.app.talk)
+        self.assertIs(self.app.button_states()["talk"], False)
 
     def test_closing_the_window(self):
         message = self.start_talking()
@@ -512,6 +597,35 @@ class WithTheAppTests(TalkWindowTest):
         self.say()
         self.read("Three.")
         self.assertEqual(self.shown(), "Three.")
+
+    def leave_unsent_words(self):
+        self.status = "blocked"
+        self.say()
+        self.assertEqual(self.app.unsent, "Hello there.")
+
+    def test_a_call_clears_unsent_words(self):
+        self.fake_calls()
+        self.leave_unsent_words()
+        self.app.start()
+        self.app.stop_call()
+        self.wait(lambda: self.app.worker is None)
+        self.read("One.")
+        self.assertEqual(self.shown(), "One.")
+
+    def test_unsent_words_do_not_follow_to_another_agent(self):
+        self.leave_unsent_words()
+        agent_voice.turn_off()
+        self.wait(lambda: self.app.agent is None)
+        self.assertEqual(self.shown(), "Hello there.")
+        agent_voice.turn_on("t4", "Lead")  # The same one
+        self.wait(lambda: self.app.agent)
+        self.read("One.")
+        self.assertIn("Hello there.\n\nOne.", self.shown())
+        agent_voice.turn_on("t5", "Other")
+        self.wait(lambda: self.app.agent["terminal"] == "t5" and self.app.reading is None)
+        self.reply("Two.", terminal="t5")
+        self.wait(lambda: "Two." in self.shown())
+        self.assertEqual(self.shown(), "Two.")
 
     def test_a_reason_is_not_kept_for_later_replies(self):
         self.start_talking()
@@ -614,6 +728,26 @@ class HerdrPressTests(TalkWindowTest):
         self.press("send", age=30)  # Late, but from this one
         self.over()
         self.assertEqual(len(self.sends), 1)
+        self.start_talking()
+        self.press("interrupt", age=30)
+        self.wait(lambda: not self.presses())
+        self.assertEqual(self.app.talk.phase, "recording")
+        self.app.talk.started -= 60
+        self.press("interrupt", age=30)
+        self.over()
+        self.assertEqual((len(self.sends), self.app.status.get()), (1, "Canceled. Nothing was sent."))
+
+    def test_an_old_interrupt_is_dropped_once_the_microphone_is_off(self):
+        self.answering.clear()
+        self.start_talking()
+        self.app.talk.started -= 60
+        self.app.talk_button.invoke()
+        self.wait(lambda: self.transcriptions)
+        self.press("interrupt", age=30)
+        self.wait(lambda: not self.presses())
+        self.answering.set()
+        self.over()
+        self.assertEqual(len(self.sends), 1)
 
     def test_talk_during_a_call_does_nothing(self):
         self.fake_calls()
@@ -663,6 +797,19 @@ class TextTests(unittest.TestCase):
             ("/[noise]", ""), ("?!", ""), ("[Music]", ""),
         ):
             self.assertEqual(talk.clean_words(text), expected, repr(text))
+
+
+class AgentCheckTests(unittest.TestCase):
+    def test_hc_ls_runs_without_herdr_variables(self):
+        output = json.dumps({"terminals": [{"address": "t4", "agent": "codex", "state": "live", "status": "idle"}]})
+        with (patch("agent_voice.subprocess.run", return_value=SimpleNamespace(stdout=output)) as run,
+              patch("agent_voice.hc_program", lambda: "hc.exe"),
+              patch.dict(os.environ, {"HC_TERMINAL": "t9", "hc_session": "x", "OTHER": "kept"})):
+            self.assertEqual(talk.check_agent("t4"), (None, "idle"))
+        self.assertEqual(run.call_args.args, (["hc.exe", "ls"],))
+        environment = run.call_args.kwargs["env"]
+        self.assertEqual([name for name in environment if name.upper().startswith("HC_")], [])
+        self.assertEqual(environment["OTHER"], "kept")
 
 
 class TranscribeTests(unittest.TestCase):

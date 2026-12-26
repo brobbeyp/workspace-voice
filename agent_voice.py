@@ -1,8 +1,7 @@
 """Reads one Herdr agent's replies aloud: which agent is on, its waiting replies, and the text to speak.
 
 Command line, used by the button in Herdr:
-    agent_voice.py on <terminal> <name>
-    agent_voice.py off
+    agent_voice.py toggle <terminal> <name>
 """
 
 import contextlib
@@ -15,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import textwrap
 import time
 from uuid import uuid4
 
@@ -28,6 +28,8 @@ MUTEX = os.getenv("WORKSPACE_VOICE_MUTEX", r"Local\WorkspaceVoice")  # speak.ps1
 TERMINAL = re.compile(r"t[0-9a-z]{1,15}")  # Terminals on other machines look like "vps/t7"
 LOCK_TIMEOUT = 5000  # Milliseconds
 SPEECH_LIMIT = 1500
+EARLIEST_CUT = 1000  # A long reply with no sentence end after this is cut between words instead
+PIECE_LIMIT = 150  # Characters; keeps the audio for one under 1 MiB, the largest message the connection accepts
 REST_ON_SCREEN = "The rest is on screen."
 
 kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -65,7 +67,8 @@ def free_mutex(handle):
 
 @contextlib.contextmanager
 def state_lock():
-    """Keep opening, closing, on and off from overlapping. A stuck holder only delays the others."""
+    """Keep opening, closing, on and off from overlapping. A stuck holder only delays the others.
+    The thread holding it can take it again."""
     handle = own_mutex(MUTEX + "-state", LOCK_TIMEOUT)
     try:
         yield
@@ -87,7 +90,7 @@ def app_running():
 
 
 def open_app(keep_agent):
-    """Become the one running app, starting off unless opened by "on". Returns False if one is already open."""
+    """Become the one running app, starting off unless opened for an agent. Returns False if one is already open."""
     global app_mutex
     with state_lock():
         app_mutex = own_mutex(MUTEX)
@@ -181,11 +184,18 @@ def turn_on(terminal, name):
 def turn_off(terminal=None):
     """Turn off, or only if this terminal is still the one that is on. Returns whether it did."""
     with state_lock():
-        if terminal is not None and (read_agent() or {}).get("terminal") != terminal:
+        if terminal is not None and (patiently(read_agent) or {}).get("terminal") != terminal:
             return False
         patiently(lambda: (FOLDER / "agent.json").unlink(missing_ok=True))
         clear()
         return True
+
+
+def toggle(terminal, name):
+    """Turn this agent off if it is being read now, or else on. The button in Herdr can show an older state."""
+    with state_lock():
+        if not (app_running() and turn_off(terminal)):
+            turn_on(terminal, name)
 
 
 def take_replies(terminal):
@@ -268,7 +278,9 @@ HEADING = re.compile(r"\s*#{1,6}\s+(.*?)(?:\s+#+)?\s*")
 BULLET = re.compile(r"\s*(?:[-*+]|(\d+)[.)])\s+(?:\[[ xX]\]\s+)?(.*)")
 TARGET = r"\((?:[^()]|\([^()]*\))*\)"
 WEB_ADDRESS = re.compile(r"<?\b(?:https?://|www\.)[^\s<>]*[^\s<>.,;:!?)\]'\"*]>?", re.IGNORECASE)
-SENTENCE_END = re.compile(r"(?<!\d)[.!?…][\"')\]”’]*(?=\s|$)")
+LIST_NUMBER = re.compile(r"\d+\.\s")
+ABBREVIATIONS = ("Dr", "Mr", "Mrs", "Ms", "Prof", "St", "No", "vs", "approx", r"[Ee]\.g", r"[Ii]\.e")
+SENTENCE_END = re.compile("".join(rf"(?<!\b{word}(?=\.))" for word in ABBREVIATIONS) + r"[.!?…][\"')\]”’]*(?=\s|$)")
 
 
 def speech_text(markdown):
@@ -284,16 +296,31 @@ def speech_text(markdown):
         parts.append(text)
         length += len(text) + 1
         if length > SPEECH_LIMIT + 1:
-            return shorten(" ".join(parts))
+            return shorten(parts)
     return " ".join(parts)
 
 
-def shorten(text):
-    text = text[:SPEECH_LIMIT + 1]
-    ends = [match.end() for match in SENTENCE_END.finditer(text) if match.end() <= SPEECH_LIMIT]
-    if ends:
-        return f"{text[:ends[-1]]} {REST_ON_SCREEN}"
-    return f"{text[:SPEECH_LIMIT].rsplit(None, 1)[0].rstrip(',;:')}. {REST_ON_SCREEN}"
+def shorten(parts):
+    text = " ".join(parts)
+    cut = start = 0
+    for part in parts:
+        number = LIST_NUMBER.match(part)
+        for match in SENTENCE_END.finditer(part, number.end() if number else 0):
+            if start + match.end() <= SPEECH_LIMIT:
+                cut = start + match.end()
+        start += len(part) + 1
+    if cut >= EARLIEST_CUT:
+        return f"{text[:cut]} {REST_ON_SCREEN}"
+    return f"{text[:SPEECH_LIMIT].rsplit(None, 1)[0].rstrip('.,;:')}. {REST_ON_SCREEN}"
+
+
+def speech_pieces(text):
+    """Split text to speak into sentences, and long ones between words, each ending in a space."""
+    start = 0
+    for end in [*(match.end() for match in SENTENCE_END.finditer(text)), len(text)]:
+        for piece in textwrap.wrap(text[start:end].strip(), PIECE_LIMIT, break_on_hyphens=False):
+            yield piece + " "
+        start = end
 
 
 def text_blocks(markdown):
@@ -358,12 +385,9 @@ def plain_text(text):
 
 def main(arguments):
     try:
-        if len(arguments) == 3 and arguments[0] == "on":
-            turn_on(arguments[1], arguments[2])
-        elif arguments == ["off"]:
-            turn_off()
-        else:
-            raise ValueError("Use: agent_voice.py on <terminal> <name>, or agent_voice.py off")
+        if len(arguments) != 3 or arguments[0] != "toggle":
+            raise ValueError("Use: agent_voice.py toggle <terminal> <name>")
+        toggle(arguments[1], arguments[2])
     except (OSError, ValueError) as error:
         print(error, file=sys.stderr)
         return 1

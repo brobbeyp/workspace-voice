@@ -16,7 +16,7 @@ import time
 import tkinter as tk
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 from uuid import uuid4
 
 import agent_voice
@@ -112,6 +112,15 @@ class SpeechTextTests(unittest.TestCase):
         self.assertTrue(spoken.endswith("item with no end. The rest is on screen."))
         spoken = agent_voice.speech_text("word " * 1000)
         self.assertTrue(spoken.endswith("word. The rest is on screen."))
+        lines = "\n".join(f"- Item {number} on this long list of things costs {number}" for number in range(200))
+        spoken = agent_voice.speech_text("Here is the breakdown.\n\n" + lines)
+        self.assertRegex(spoken, r" Item (\d+) on this long list of things costs \1\. The rest is on screen\.$")
+        self.assertGreater(len(spoken), 1400)
+        spoken = agent_voice.speech_text("Here is the breakdown.\n" + "word " * 1000)
+        self.assertTrue(spoken.endswith("word. The rest is on screen."))
+        self.assertGreater(len(spoken), 1400)
+        spoken = agent_voice.speech_text("\n".join(f"{number}. {'x' * 99}" for number in range(100, 200)))
+        self.assertTrue(spoken.endswith("x. The rest is on screen."))
         started = time.monotonic()
         for awkward in ("*" * 50000, "`" * 50000, "[" * 50000, "_a" * 25000, " " * 50000 + "x", "|-" * 25000,
                         "# " + "a " * 25000, "(" * 50000):
@@ -119,24 +128,51 @@ class SpeechTextTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 5)
 
 
+    def test_cut_skips_abbreviations_and_list_numbers(self):
+        start = "word " * 240 + "end."
+        for last in ("Ask Dr.", "See No.", "Use tools, e.g.", "Ask (Mrs.", "One vs."):
+            spoken = agent_voice.speech_text(f"{start} {last} {'more ' * 200}")
+            self.assertTrue(spoken.endswith("word end. The rest is on screen."), last)
+        spoken = agent_voice.speech_text(f"{start}\n12. {'more ' * 200}")
+        self.assertTrue(spoken.endswith("word end. The rest is on screen."))
+
+    def test_pieces_are_short_and_keep_every_word(self):
+        text = "Ask Dr. Smith. Then wait! " + "word " * 100 + "end."
+        pieces = list(agent_voice.speech_pieces(text))
+        self.assertEqual(pieces[:2], ["Ask Dr. Smith. ", "Then wait! "])
+        self.assertEqual("".join(pieces), text + " ")
+        self.assertLessEqual(max(map(len, pieces)), 151)
+
+
 class SelectionTests(AgentVoiceTest):
     def test_on_switch_and_off(self):
         self.reply("old")
-        self.assertEqual(agent_voice.main(["on", "t4", "José’s  “lead”\n"]), 0)
+        self.assertEqual(agent_voice.main(["toggle", "t4", "José’s  “lead”\n"]), 0)
         self.assertEqual(agent_voice.read_agent(), {"terminal": "t4", "name": "José’s “lead”"})
         self.assertEqual(self.replies(), [])
         agent_voice.start_app.assert_called_once()
-        self.assertEqual(agent_voice.main(["on", "t1b", ""]), 0)
+        running = patch("agent_voice.app_running", return_value=True)
+        running.start()
+        self.addCleanup(running.stop)
+        self.assertEqual(agent_voice.main(["toggle", "t1b", ""]), 0)
         self.assertEqual(agent_voice.read_agent(), {"terminal": "t1b", "name": "t1b"})
         self.assertFalse(agent_voice.turn_off("t4"))
         self.assertIsNotNone(agent_voice.read_agent())
         self.reply("old")
-        self.assertEqual(agent_voice.main(["off"]), 0)
+        self.assertEqual(agent_voice.main(["toggle", "t1b", ""]), 0)
         self.assertEqual(list(self.folder.iterdir()), [])
+        agent_voice.start_app.assert_called_once()
+
+    def test_first_click_after_a_crash_turns_on(self):
+        agent_voice.turn_on("t4", "Lead")  # Left behind: no app is running
+        self.assertEqual(agent_voice.main(["toggle", "t4", "Lead"]), 0)
+        self.assertEqual(agent_voice.read_agent()["terminal"], "t4")
+        self.assertEqual(agent_voice.start_app.call_count, 2)
 
     def test_bad_requests_change_nothing(self):
         with patch("sys.stderr"):
-            for arguments in (["on", "vps/t7", "x"], ["on", "../t4", "x"], ["on", "t4\n", "x"], ["on", "t4"], [], ["what"]):
+            for arguments in (["toggle", "vps/t7", "x"], ["toggle", "../t4", "x"], ["toggle", "t4\n", "x"],
+                              ["toggle", "t4"], [], ["what"], ["what", "t4", "x"]):
                 self.assertEqual(agent_voice.main(arguments), 1, arguments)
         self.assertEqual(list(self.folder.iterdir()), [])
         agent_voice.start_app.assert_not_called()
@@ -144,7 +180,7 @@ class SelectionTests(AgentVoiceTest):
     def test_failed_start_turns_off_again(self):
         agent_voice.start_app.side_effect = FileNotFoundError
         with patch("sys.stderr"):
-            self.assertEqual(agent_voice.main(["on", "t4", "Lead"]), 1)
+            self.assertEqual(agent_voice.main(["toggle", "t4", "Lead"]), 1)
         self.assertEqual(list(self.folder.iterdir()), [])
 
     def test_damaged_agent_file_is_off(self):
@@ -208,6 +244,10 @@ class SingleInstanceTests(AgentVoiceTest):
             self.assertEqual(sorted(answers), ["False", "False", "False", "True"])
             self.assertTrue(agent_voice.app_running())
             self.assertFalse(agent_voice.open_app(keep_agent=True))
+            agent_voice.toggle("t4", "Lead")
+            self.assertEqual(agent_voice.read_agent()["terminal"], "t4")
+            agent_voice.toggle("t4", "Lead")
+            self.assertIsNone(agent_voice.read_agent())
             agent_voice.turn_on("t4", "Lead")
             agent_voice.start_app.assert_not_called()
             # A crashed app must not block the next one, which starts off
@@ -221,7 +261,7 @@ class SingleInstanceTests(AgentVoiceTest):
             for process in started:
                 process.communicate()
 
-    def test_only_an_app_opened_by_on_keeps_the_agent(self):
+    def test_only_an_app_opened_for_an_agent_keeps_it(self):
         agent_voice.turn_on("t4", "Lead")
         self.assertTrue(agent_voice.open_app(keep_agent=True))
         self.assertEqual(agent_voice.read_agent()["terminal"], "t4")
@@ -254,7 +294,7 @@ class SingleInstanceTests(AgentVoiceTest):
             self.assertEqual(agent_voice.app_command()[0][0], str(python))
 
     def test_app_survives_the_end_of_the_program_that_started_it(self):
-        """Runs "on" in a job that ends everything in it, as Herdr may, with a stand-in for the app."""
+        """Turns an agent on in a job that ends everything in it, as Herdr may, with a stand-in for the app."""
         done = self.local / "done.txt"
         stand_in = self.local / "app.py"
         stand_in.write_text(f"import sys, time; time.sleep(1.5); open({str(done)!r}, 'w').write(' '.join(sys.argv[1:]))")
@@ -269,7 +309,7 @@ class SingleInstanceTests(AgentVoiceTest):
             from pathlib import Path
             sys.stdin.readline()
             agent_voice.app_command = lambda: ([sys.executable, "-B", sys.argv[1], agent_voice.KEEP_AGENT], None)
-            print(agent_voice.main(["on", "t4", "Lead"]), flush=True)
+            print(agent_voice.main(["toggle", "t4", "Lead"]), flush=True)
             time.sleep(30)
         """), str(stand_in)], cwd=HERE, env=self.environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.assertTrue(kernel.AssignProcessToJobObject(job, ctypes.c_void_p(int(parent._handle))))
@@ -294,6 +334,7 @@ class WindowTests(AgentVoiceTest):
         self.release = threading.Event()  # Lets readings finish
         self.failure = None
         self.speakers = True
+        self.stuck = False
         self.streams = []
         test = self
 
@@ -302,6 +343,8 @@ class WindowTests(AgentVoiceTest):
             session.emit("status", "Speaking")
             if test.failure:
                 raise test.failure
+            if test.stuck:  # Nothing else in the reading's thread runs, so it can't be cut
+                test.release.wait(10)
             while not test.release.is_set():
                 await app_module.asyncio.sleep(0.01)
             session.emit("status", "Ready")
@@ -310,8 +353,19 @@ class WindowTests(AgentVoiceTest):
             if not test.speakers:
                 raise ValueError("No speakers")
             stream = SimpleNamespace(active=True, closed=False)
-            stream.start = lambda: options["callback"](bytearray(960), 480, None, None)
-            stream.close = lambda: setattr(stream, "closed", True)
+
+            def play():
+                while not stream.closed:
+                    options["callback"](bytearray(960), 480, None, None)
+                    time.sleep(0.01)
+
+            def close():
+                stream.closed = True
+                thread.join()
+
+            thread = threading.Thread(target=play, daemon=True)
+            stream.start = thread.start
+            stream.close = close
             test.streams.append(stream)
             return stream
 
@@ -361,7 +415,7 @@ class WindowTests(AgentVoiceTest):
 
     def read(self, text):
         self.reply(text)
-        self.wait(lambda: self.spoken and self.spoken[-1][0] == text)
+        self.wait(lambda: self.spoken and self.spoken[-1][0] == text + " ")
 
     def shown(self):
         return self.app.reply.get("1.0", "end-1c")
@@ -373,7 +427,8 @@ class WindowTests(AgentVoiceTest):
         self.assertEqual(self.app.agent_name.get(), "Lead (t4)")
         self.reply("**Hello** there")
         self.wait(lambda: self.spoken)
-        self.assertEqual(self.spoken, [("Hello there.", "one")])
+        self.assertEqual(self.spoken, [("Hello there. ", "one")])
+        self.assertIs(self.app.reading.session.config["private"], True)
         self.assertEqual(self.shown(), "**Hello** there")
         self.assertEqual(self.buttons(), ["normal", "normal", "disabled"])
         self.assertEqual(self.replies(), [])
@@ -395,15 +450,20 @@ class WindowTests(AgentVoiceTest):
         self.assertEqual(self.shown(), "One.")
         self.release.set()
         self.wait(lambda: len(self.spoken) == 2 and self.app.reading is None)
-        self.assertEqual(self.spoken[1][0], "Three.")
+        self.assertEqual(self.spoken[1][0], "Three. ")
 
     def test_interrupt_stops_the_reading(self):
         self.read("One.")
         reading = self.app.reading
+        playback = reading.session.playback
+        playback.buffer.extend(b"\1" * 96000)
         self.app.interrupt()
         self.assertTrue(reading.stop.is_set())
+        self.assertFalse(playback.pending(playback.generation))  # Silent at once, not when the thread ends
+        reading.put(("status", "Speaking"))
         self.assertEqual(self.app.status.get(), "Ready")
         self.wait(lambda: self.app.reading is None)
+        self.assertEqual(self.app.status.get(), "Ready")
         self.assertEqual(self.buttons(), ["normal", "disabled", "normal"])
         self.assertEqual(len(self.spoken), 1)
 
@@ -416,7 +476,7 @@ class WindowTests(AgentVoiceTest):
         self.wait(lambda: self.app.agent_name.get() == "Other (t5)" and self.app.reading is None)
         self.reply("From five.", terminal="t5")
         self.wait(lambda: len(self.spoken) == 2)
-        self.assertEqual(self.spoken[1][0], "From five.")
+        self.assertEqual(self.spoken[1][0], "From five. ")
         agent_voice.turn_off()
         self.wait(lambda: self.app.agent_name.get() == "Off" and self.app.reading is None)
         self.reply("While off.", terminal="t5")
@@ -446,7 +506,12 @@ class WindowTests(AgentVoiceTest):
         self.assertEqual(self.buttons(), ["disabled", "normal", "disabled"])
         self.app.stop_call()
         self.wait(lambda: len(self.spoken) == 2)
-        self.assertEqual(self.spoken[1][0], "Three.")
+        self.assertEqual(self.spoken[1][0], "Three. ")
+        self.app.start()
+        self.wait(lambda: len(calls) == 2)
+        self.app.stop_call()
+        self.wait(lambda: self.app.worker is None and self.app.reading is None)
+        self.assertEqual(self.buttons(), ["normal", "disabled", "normal"])
 
     def test_problems_leave_the_text_and_a_working_app(self):
         self.app.saved["eleven_key"] = ""
@@ -482,20 +547,53 @@ class WindowTests(AgentVoiceTest):
                 self.wait(lambda: self.app.agent_name.get() == "Off")
         self.assertIsNone(agent_voice.read_agent())
 
-    def test_window_closes_during_a_reading_even_if_it_is_stuck(self):
-        self.read("One.")
+    def closing_time(self):
+        """Close the window and return how long it stayed open."""
+        started = time.monotonic()
         self.app.close()
-        with patch.object(self.app, "reading", SimpleNamespace(stop=threading.Event(), cut=lambda: None)):
-            with patch("app.CLOSE_TIMEOUT", 0.3):
-                self.app.close_by = None
-                started = time.monotonic()
-                self.app.close()
-                with self.assertRaises(tk.TclError):
-                    while time.monotonic() - started < 3:
-                        self.root.update()
-                        self.root.winfo_exists()
-                        time.sleep(0.01)
-        self.assertLess(time.monotonic() - started, 2)
+        while time.monotonic() - started < 3:
+            self.root.update()
+            try:
+                self.root.winfo_exists()
+            except tk.TclError:
+                return time.monotonic() - started
+            time.sleep(0.01)
+        self.fail("The window did not close")
+
+    def test_closing_cuts_the_reading_and_starts_no_other(self):
+        self.read("One.")
+        self.reply("Two.")
+        self.wait(lambda: self.app.waiting)
+        reading = self.app.reading
+        with patch("app.CLOSE_TIMEOUT", 10):
+            self.closing_time()
+        reading.thread.join(1)
+        self.assertFalse(reading.thread.is_alive())
+        self.assertEqual((len(self.spoken), self.app.waiting), (1, "Two."))
+
+    def test_window_closes_even_if_the_reading_is_stuck(self):
+        self.stuck = True
+        self.read("One.")
+        with patch("app.CLOSE_TIMEOUT", 0.3):
+            self.assertGreaterEqual(self.closing_time(), 0.3)
+        self.assertTrue(self.app.reading.thread.is_alive())
+
+
+class MainTests(unittest.TestCase):
+    def test_window_follows_the_agent_and_closing_it_turns_off(self):
+        steps = Mock()
+        with (patch("agent_voice.open_app", return_value=True), patch("agent_voice.close_app", steps.close_app),
+              patch("app.App", return_value=Mock(watch_agent=steps.watch_agent)),
+              patch("app.tk.Tk", return_value=Mock(mainloop=steps.mainloop)),
+              patch("app.configure_logging", return_value=False), patch("app.install_hooks"), patch("app.device_label"),
+              patch("sounddevice.query_devices"), patch("sounddevice.query_hostapis"), patch("sys.argv", ["app.py"])):
+            app_module.main()
+            self.assertEqual(steps.mock_calls, [call.watch_agent(), call.mainloop(), call.close_app()])
+            steps.reset_mock()
+            steps.mainloop.side_effect = RuntimeError
+            with self.assertRaises(RuntimeError):
+                app_module.main()
+            self.assertEqual(steps.mock_calls[-1], call.close_app())
 
 
 class SpeechTests(unittest.IsolatedAsyncioTestCase):
@@ -503,13 +601,18 @@ class SpeechTests(unittest.IsolatedAsyncioTestCase):
         """The real speech code against a stand-in for ElevenLabs on this computer."""
         received = []
         played = bytearray()
-        audio = bytes(range(1, 241)) * 40
+        spoken = "Hello there. " + "This is one more sentence to read. " * 10 + "word " * 60 + "end."
+        audio = bytearray()
 
         async def handler(socket):
             async for message in socket:
                 received.append(json.loads(message))
+                if "inputs" in received[-1]:  # Audio at 15 characters a second, in one message for each one received
+                    size = len(received[-1]["inputs"][0]["text"]) * 3200
+                    block = (bytes(range(1, 241)) * (size // 240 + 1))[:size]
+                    audio.extend(block)
+                    await socket.send(json.dumps({"audio": base64.b64encode(block).decode()}))
                 if "close_socket" in received[-1]:
-                    await socket.send(json.dumps({"audio": base64.b64encode(audio).decode()}))
                     await socket.send(json.dumps({"is_final": True}))
 
         def output(callback, **options):
@@ -518,9 +621,9 @@ class SpeechTests(unittest.IsolatedAsyncioTestCase):
 
             def play():
                 while stream.active:
-                    block = bytearray(960)
-                    callback(block, 480, None, None)
-                    played.extend(block)
+                    block = bytearray(48000)  # Faster than real speakers
+                    callback(block, 24000, None, None)
+                    played.extend(block.rstrip(b"\0"))
                     time.sleep(0.005)
 
             return stream
@@ -531,13 +634,16 @@ class SpeechTests(unittest.IsolatedAsyncioTestCase):
             with (patch("sounddevice.RawOutputStream", output), patch("sounddevice.query_devices", lambda *a: {"name": "Fake"}),
                   patch("websockets.asyncio.client.connect",
                         lambda url, **options: connect(f"ws://127.0.0.1:{port}", proxy=None, **options))):
-                reading = app_module.Reading("Hello there.", {"eleven_key": "e", "output": None, "input": None}, events,
+                reading = app_module.Reading(spoken, {"eleven_key": "e", "output": None, "input": None}, events,
                                              lambda: "one")
                 reading.thread.start()
                 await app_module.asyncio.to_thread(reading.thread.join, 8)
         self.assertFalse(reading.thread.is_alive())
-        self.assertEqual(received[1], {"inputs": [{"text": "Hello there. ", "voice_id": "one"}]})
-        self.assertIn(audio, bytes(played))
+        inputs = [message["inputs"][0] for message in received if "inputs" in message]
+        self.assertEqual("".join(item["text"] for item in inputs), spoken + " ")
+        self.assertEqual({item["voice_id"] for item in inputs}, {"one"})
+        self.assertGreater(len(audio) * 4 / 3, 2**20)  # As one message this would be refused
+        self.assertEqual(played, audio)
         shown = []
         while not events.empty():
             shown.append(events.get_nowait()[1][1])
@@ -562,8 +668,11 @@ class PrivacyTests(unittest.IsolatedAsyncioTestCase):
 class HookTests(AgentVoiceTest):
     TEXT = "Café – “curly” it’s 日本 <b> & \\path\\\nline two"
 
-    def run_hook(self, terminal="t4", data=None):
-        environment = {name: value for name, value in self.environment.items() if name != "HC_TERMINAL_ID"}
+    def run_hook(self, terminal="t4", data=None, attended=None):
+        environment = {name: value for name, value in self.environment.items()
+                       if name not in ("HC_TERMINAL_ID", "CLAUDE_CODE_SESSION_ATTENDED")}
+        if attended:
+            environment["CLAUDE_CODE_SESSION_ATTENDED"] = attended
         if terminal:
             environment["HC_TERMINAL_ID"] = terminal
         if data is None:
@@ -581,21 +690,27 @@ class HookTests(AgentVoiceTest):
         self.run_hook()
         path, = self.replies()
         self.assertRegex(path.name, r"^reply-[0-9a-f]{32}\.json$")
-        self.assertEqual(json.loads(path.read_bytes()), {"terminal": "t4", "text": self.TEXT})  # A BOM would fail here
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"terminal": "t4", "text": self.TEXT})  # A BOM fails
+        self.assertEqual(agent_voice.take_replies("t4"), self.TEXT)
+        self.run_hook(attended="1")
         self.assertEqual(agent_voice.take_replies("t4"), self.TEXT)
 
     def test_silent_cases_write_nothing(self):
+        def silent(**options):
+            self.run_hook(**options)
+            self.assertEqual(self.replies(), [], options)
+
         agent_voice.turn_on("t4", "Lead")
-        self.run_hook()  # The app isn't running
+        silent()  # The app isn't running
         self.assertTrue(agent_voice.open_app(keep_agent=True))
         self.addCleanup(agent_voice.close_app)
-        self.run_hook(terminal=None)
-        self.run_hook(terminal="t5")
+        silent(terminal=None)
+        silent(terminal="t5")
+        silent(attended="0")  # A "claude -p" run by the agent
         for data in (b"", b"not json", b"{}", b'{"last_assistant_message": null}', b'{"last_assistant_message": "  "}'):
-            self.run_hook(data=data)
+            silent(data=data)
         agent_voice.turn_off()
-        self.run_hook()
-        self.assertEqual(self.replies(), [])
+        silent()
 
 
 if __name__ == "__main__":

@@ -65,7 +65,8 @@ class Reading:
             outdata[:] = self.session.playback.read(frames * 2)
 
         text = asyncio.Queue()
-        text.put_nowait(self.text)
+        for piece in agent_voice.speech_pieces(self.text):
+            text.put_nowait(piece)
         text.put_nowait(None)
         output = asyncio.create_task(self.session.monitor_output(sd, output_callback))
         speech = None

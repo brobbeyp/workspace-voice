@@ -27,10 +27,8 @@ KEEP_AGENT = "--keep-agent"  # Tells the app that it was opened for the agent in
 MUTEX = os.getenv("WORKSPACE_VOICE_MUTEX", r"Local\WorkspaceVoice")  # speak.ps1 looks for the same name
 TERMINAL = re.compile(r"t[0-9a-z]{1,15}")  # Terminals on other machines look like "vps/t7"
 LOCK_TIMEOUT = 5000  # Milliseconds
-SPEECH_LIMIT = 1500
-EARLIEST_CUT = 1000  # A long reply with no sentence end after this is cut between words instead
+MARKS_LIMIT = 6000  # Characters of a paragraph searched for marks at once; keeps odd text from freezing the window
 PIECE_LIMIT = 150  # Characters; keeps the audio for one under 1 MiB, the largest message the connection accepts
-REST_ON_SCREEN = "The rest is on screen."
 
 kernel = ctypes.WinDLL("kernel32", use_last_error=True)
 kernel.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
@@ -278,7 +276,6 @@ HEADING = re.compile(r"\s*#{1,6}\s+(.*?)(?:\s+#+)?\s*")
 BULLET = re.compile(r"\s*(?:[-*+]|(\d+)[.)])\s+(?:\[[ xX]\]\s+)?(.*)")
 TARGET = r"\((?:[^()]|\([^()]*\))*\)"
 WEB_ADDRESS = re.compile(r"<?\b(?:https?://|www\.)[^\s<>]*[^\s<>.,;:!?)\]'\"*]>?", re.IGNORECASE)
-LIST_NUMBER = re.compile(r"\d+\.\s")
 ABBREVIATIONS = ("Dr", "Mr", "Mrs", "Ms", "Prof", "St", "No", "vs", "approx", r"[Ee]\.g", r"[Ii]\.e")
 SENTENCE_END = re.compile("".join(rf"(?<!\b{word}(?=\.))" for word in ABBREVIATIONS) + r"[.!?…][\"')\]”’]*(?=\s|$)")
 
@@ -286,32 +283,14 @@ SENTENCE_END = re.compile("".join(rf"(?<!\b{word}(?=\.))" for word in ABBREVIATI
 def speech_text(markdown):
     """Turn a Markdown reply into text to read aloud, or "" if nothing in it can be read."""
     parts = []
-    length = 0
     for block in text_blocks(markdown):
-        text = plain_text(block)
+        text = " ".join(map(plain_text, textwrap.wrap(block, MARKS_LIMIT, break_on_hyphens=False)))
         if not any(character.isalnum() for character in text):
             continue
         if not re.search(r"[.!?:…][\"')\]”’]*$", text):
             text = text.rstrip(",;") + "."
         parts.append(text)
-        length += len(text) + 1
-        if length > SPEECH_LIMIT + 1:
-            return shorten(parts)
     return " ".join(parts)
-
-
-def shorten(parts):
-    text = " ".join(parts)
-    cut = start = 0
-    for part in parts:
-        number = LIST_NUMBER.match(part)
-        for match in SENTENCE_END.finditer(part, number.end() if number else 0):
-            if start + match.end() <= SPEECH_LIMIT:
-                cut = start + match.end()
-        start += len(part) + 1
-    if cut >= EARLIEST_CUT:
-        return f"{text[:cut]} {REST_ON_SCREEN}"
-    return f"{text[:SPEECH_LIMIT].rsplit(None, 1)[0].rstrip('.,;:')}. {REST_ON_SCREEN}"
 
 
 def speech_pieces(text):
@@ -362,7 +341,7 @@ def text_blocks(markdown):
 
 def plain_text(text):
     """Remove Markdown marks and web addresses, keeping the text of links and inline code."""
-    text = text[:SPEECH_LIMIT * 4].replace("\0", "")
+    text = text.replace("\0", "")
     kept = []
 
     def keep(match):

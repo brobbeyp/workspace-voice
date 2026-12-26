@@ -100,41 +100,21 @@ class SpeechTextTests(unittest.TestCase):
         for text in ("", "```\ncode\n```", "https://example.com", "---\n\n| a |\n|---|\n| b |", "**  **"):
             self.assertEqual(agent_voice.speech_text(text), "", text)
 
-    def test_long_text_is_cut_at_a_sentence(self):
-        sentence = "This sentence mentions version 2.5 of voice.py today."
-        spoken = agent_voice.speech_text(" ".join([sentence] * 60))
-        self.assertTrue(spoken.endswith(f"{sentence} The rest is on screen."))
-        self.assertLessEqual(len(spoken), 1500 + 23)
-        self.assertGreater(len(spoken), 1400)
-        exact = "a" * 1499 + "."
-        self.check(exact, exact)
-        spoken = agent_voice.speech_text("- item with no end\n" * 200)
-        self.assertTrue(spoken.endswith("item with no end. The rest is on screen."))
-        spoken = agent_voice.speech_text("word " * 1000)
-        self.assertTrue(spoken.endswith("word. The rest is on screen."))
-        lines = "\n".join(f"- Item {number} on this long list of things costs {number}" for number in range(200))
-        spoken = agent_voice.speech_text("Here is the breakdown.\n\n" + lines)
-        self.assertRegex(spoken, r" Item (\d+) on this long list of things costs \1\. The rest is on screen\.$")
-        self.assertGreater(len(spoken), 1400)
-        spoken = agent_voice.speech_text("Here is the breakdown.\n" + "word " * 1000)
-        self.assertTrue(spoken.endswith("word. The rest is on screen."))
-        self.assertGreater(len(spoken), 1400)
-        spoken = agent_voice.speech_text("\n".join(f"{number}. {'x' * 99}" for number in range(100, 200)))
-        self.assertTrue(spoken.endswith("x. The rest is on screen."))
+    def test_long_text_is_read_in_full(self):
+        lines = [f"Item {number} on this long list costs {number}." for number in range(500)]
+        self.check("\n".join(f"- {line}" for line in lines), " ".join(lines))
+        self.check(" ".join(lines), " ".join(lines))
+
+    def test_awkward_text_is_quick(self):
         started = time.monotonic()
         for awkward in ("*" * 50000, "`" * 50000, "[" * 50000, "_a" * 25000, " " * 50000 + "x", "|-" * 25000,
                         "# " + "a " * 25000, "(" * 50000):
             agent_voice.speech_text(awkward)
         self.assertLess(time.monotonic() - started, 5)
 
-
-    def test_cut_skips_abbreviations_and_list_numbers(self):
-        start = "word " * 240 + "end."
-        for last in ("Ask Dr.", "See No.", "Use tools, e.g.", "Ask (Mrs.", "One vs."):
-            spoken = agent_voice.speech_text(f"{start} {last} {'more ' * 200}")
-            self.assertTrue(spoken.endswith("word end. The rest is on screen."), last)
-        spoken = agent_voice.speech_text(f"{start}\n12. {'more ' * 200}")
-        self.assertTrue(spoken.endswith("word end. The rest is on screen."))
+    def test_pieces_do_not_end_at_abbreviations(self):
+        for text in ("Ask Dr. Smith. ", "See No. 5. ", "Use tools, e.g. this. ", "Ask (Mrs. Lee). ", "One vs. two. "):
+            self.assertEqual(list(agent_voice.speech_pieces(text)), [text], text)
 
     def test_pieces_are_short_and_keep_every_word(self):
         text = "Ask Dr. Smith. Then wait! " + "word " * 100 + "end."

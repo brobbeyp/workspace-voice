@@ -55,7 +55,7 @@ Click the speaker button on a Claude Code pane in Herdr to have that agent's rep
 
 - Only one agent is read at a time, and it always starts off: closing the app turns it off, and so does the agent ending.
 - Reading a reply uses only ElevenLabs, not OpenAI or the microphone. The text of each reply is sent to ElevenLabs.
-- Code blocks, tables and web addresses are skipped. After about 1,500 characters it stops and says the rest is on screen.
+- Code blocks, tables and web addresses are skipped. Long replies are read in full, as in calls; click Interrupt to stop.
 - Replies that arrive during a call wait until it ends. Only the newest waiting reply is read.
 - **Interrupt** stops a reading and **Replay reply** repeats the last one.
 

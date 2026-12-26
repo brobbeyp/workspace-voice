@@ -931,7 +931,8 @@ class VoiceSession:
             
             # Walk the error to find close frames
             try:
-                log_close_frames(error)
+                if not self.config.get("private"):
+                    log_close_frames(error)
             except Exception:
                 pass  # Don't let logging errors break the main flow
             
@@ -959,9 +960,10 @@ class VoiceSession:
                     if type(status) is int:
                         LOG.warning("ElevenLabs reported a stream error (status=%d)", status)
                     keys = [self.config.get("eleven_key"), self.config.get("openai_key")]
-                    LOG.warning("ElevenLabs error: %r message: %r",
-                                redact(event.get("error", ""), keys)[:200],
-                                redact(event.get("message", ""), keys)[:200])
+                    if not self.config.get("private"):  # Server text can quote what was being read
+                        LOG.warning("ElevenLabs error: %r message: %r",
+                                    redact(event.get("error", ""), keys)[:200],
+                                    redact(event.get("message", ""), keys)[:200])
                     raise SpeechStreamError(stream_error_code(event, keys))
                 if event.get("audio"):
                     async with asyncio.timeout(65):

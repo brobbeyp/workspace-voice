@@ -46,9 +46,20 @@ The Call tab also shows the conversation model, speech model, microphone and spe
 The assistant keeps short, dated facts between calls: lasting goals, preferences, decisions, people and projects it hears about, plus anything you ask it to remember. Say "forget that" or "that's changed" to update them. A notice on the Call tab shows what was saved, updated or forgotten.
 
 - Click **Open memory** to read, edit or delete entries in Notepad. They are plain text, one fact per line, in `%LOCALAPPDATA%\WorkspaceVoice\memories.md`. Your edits apply from the next call. If you edit during a call, save promptly and reopen the file before editing again, because Notepad can overwrite what the assistant saved while it was open.
-- Open only one Workspace Voice window at a time. Two windows can overwrite each other's memories.
+- Only one Workspace Voice window can be open. Opening it again brings the first window forward.
 - Memory holds 8,000 characters and warns from 80%. When it is full, new facts are refused and nothing is removed for you.
 - The saved facts are sent to OpenAI at the start of every call. Keep passwords, keys and card, bank or ID numbers out of the file. The app refuses to save some common kinds, but it cannot catch them all.
+
+### Hearing one Herdr agent
+Click the speaker button on a Claude Code pane in Herdr to have that agent's replies read aloud in your chosen voice. This opens the app if needed. Click it again to turn it off, or click another agent's button to switch. The Call tab shows which agent is on.
+
+- Only one agent is read at a time, and it always starts off: closing the app turns it off, and so does the agent ending.
+- Reading a reply uses only ElevenLabs, not OpenAI or the microphone. The text of each reply is sent to ElevenLabs.
+- Code blocks, tables and web addresses are skipped. After about 1,500 characters it stops and says the rest is on screen.
+- Replies that arrive during a call wait until it ends. Only the newest waiting reply is read.
+- **Interrupt** stops a reading and **Replay reply** repeats the last one.
+
+The Claude Code Stop hook (`speak.ps1`) passes replies to the app through `%LOCALAPPDATA%\WorkspaceVoice\agent-voice`, where each is deleted as soon as it is read.
 
 ### Alternative: Encrypted Settings File
 If environment variables are not set, the system will fall back to encrypted settings stored in:
@@ -104,6 +115,7 @@ If you see "Please configure your API keys" error:
 
 - `voice.py`: Main voice processing module with all improvements
 - `memory.py`: What the assistant remembers between calls
+- `agent_voice.py`: Which Herdr agent is read aloud, and its replies
 - `app.py`: GUI application that handles settings and user interface
 - `launcher.py`: Simple launcher script
 - `launch.bat`: Windows batch file for easy launching

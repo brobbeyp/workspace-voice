@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import gc
 import io
 import json
 import os
@@ -556,6 +557,7 @@ class CallTabTests(unittest.TestCase):
     def open_app(self, wait=True):
         root = tk.Tk()
         root.withdraw()
+        self.addCleanup(gc.collect)  # Tk stops Python if a later test's thread frees this window's objects
         self.addCleanup(root.destroy)
         devices = [{"name": "USB mic", "hostapi": 0, "max_input_channels": 1, "max_output_channels": 0}]
         app = App(root, devices, [{"name": "MME"}], {"output": "Windows default (Headset)"})

@@ -228,6 +228,15 @@ class SelectionTests(AgentVoiceTest):
                              (answer(address="t5"), True), (b"", False), (b"[]", False), (b'{"terminals": null}', False)):
             with patch("agent_voice.list_terminals", return_value=output):
                 self.assertEqual(agent_voice.agent_gone("t4"), gone, output)
+        for agent in ("claude-code", "antigravity", "codex", "gemini", "gemini-cli"):
+            for state, gone in (("live", False), ("exited", True), (None, True)):
+                with patch("agent_voice.list_terminals", return_value=answer(agent=agent, state=state)):
+                    self.assertEqual(agent_voice.agent_gone("t4"), gone, (agent, state))
+        for agent in ("pwsh.exe", "opencode", "", None):
+            with patch("agent_voice.list_terminals", return_value=answer(agent=agent)):
+                self.assertTrue(agent_voice.agent_gone("t4"), agent)
+        with patch("agent_voice.list_terminals", return_value=b'{"terminals": [{"address": "t4"}]}'):
+            self.assertTrue(agent_voice.agent_gone("t4"))
         for error in (OSError, subprocess.TimeoutExpired("hc", 8), subprocess.CalledProcessError(1, "hc")):
             with patch("agent_voice.list_terminals", side_effect=error):
                 self.assertFalse(agent_voice.agent_gone("t4"))
@@ -876,7 +885,9 @@ class PrivacyTests(unittest.IsolatedAsyncioTestCase):
 class HookTests(AgentVoiceTest):
     TEXT = "Café – “curly” it’s 日本 <b> & \\path\\\nline two"
 
-    def run_hook(self, terminal="t4", data=None, attended=None):
+    ALLOW = b'{"decision":"allow"}'
+
+    def run_hook(self, terminal="t4", data=None, attended=None, agent=None, output=b""):
         environment = {name: value for name, value in self.environment.items()
                        if name not in ("HC_TERMINAL_ID", "CLAUDE_CODE_SESSION_ATTENDED")}
         if attended:
@@ -885,10 +896,47 @@ class HookTests(AgentVoiceTest):
             environment["HC_TERMINAL_ID"] = terminal
         if data is None:
             data = json.dumps({"hook_event_name": "Stop", "last_assistant_message": self.TEXT}, ensure_ascii=False).encode()
-        result = subprocess.run([str(POWERSHELL), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(HOOK)],
+        elif isinstance(data, dict):
+            data = json.dumps(data, ensure_ascii=False).encode()
+        command = [str(POWERSHELL), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(HOOK)]
+        result = subprocess.run(command + (["-Agent", agent] if agent else []),
                                 input=data, capture_output=True, env=environment, timeout=20,
                                 creationflags=subprocess.CREATE_NO_WINDOW)
-        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, output, b""))
+
+    def start(self):
+        agent_voice.turn_on("t4", "Lead")
+        self.assertTrue(agent_voice.open_app(keep_agent=True))
+        self.addCleanup(agent_voice.close_app)
+
+    def spoken(self, **options):
+        """Run the hook and return the text it left for the app, or None."""
+        self.run_hook(**options)
+        paths = self.replies()
+        if not paths:
+            return None
+        path, = paths
+        reply = json.loads(path.read_text(encoding="utf-8"))  # A BOM fails
+        path.unlink()
+        self.assertEqual(reply, {"terminal": "t4", "text": reply["text"]})
+        return reply["text"]
+
+    def step(self, index, content, kind="PLANNER_RESPONSE", **changes):
+        source = "USER_EXPLICIT" if kind == "USER_INPUT" else "MODEL"
+        return {"step_index": index, "source": source, "type": kind, "status": "DONE", "content": content, **changes}
+
+    def transcript(self, *steps, name="transcript.jsonl"):
+        """Write a transcript. A step given as text is written as it is."""
+        folder = self.local / "logs é [1]"  # Brackets are wildcards to some PowerShell commands
+        folder.mkdir(exist_ok=True)
+        lines = [step if isinstance(step, str) else json.dumps(step, ensure_ascii=False) for step in steps]
+        path = folder / name
+        path.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
+        return path
+
+    def antigravity(self, path, agent="antigravity", **changes):
+        data = {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "transcriptPath": str(path), **changes}
+        return self.spoken(data=data, agent=agent, output=self.ALLOW)
 
     def test_reply_reaches_the_app_exactly(self):
         self.assertTrue(HOOK.read_bytes().isascii())
@@ -919,6 +967,74 @@ class HookTests(AgentVoiceTest):
             silent(data=data)
         agent_voice.turn_off()
         silent()
+
+    def test_codex_reply(self):
+        self.start()
+        data = {"hook_event_name": "Stop", "transcript_path": "x", "last_assistant_message": self.TEXT}
+        self.assertEqual(self.spoken(data=data, agent="codex"), self.TEXT)
+        self.assertIsNone(self.spoken(data={**data, "last_assistant_message": None}, agent="codex"))
+
+    def test_gemini_reply(self):
+        self.start()
+        data = {"hook_event_name": "AfterAgent", "prompt": "Hi", "prompt_response": self.TEXT}
+        for agent in ("gemini", None):  # Recognized by its input too
+            self.assertEqual(self.spoken(data=data, agent=agent, output=b"{}"), self.TEXT)
+
+    def test_antigravity_reply(self):
+        self.start()
+        path = self.transcript(self.step(0, "Hi", "USER_INPUT"), self.step(1, "Looking", tool_calls=[{"name": "x"}]),
+                               self.step(2, "a file", "GENERIC"), self.step(3, self.TEXT), "{damaged",
+                               self.step(4, "half", status="RUNNING"), self.step(5, "not mine", source="SYSTEM"),
+                               self.step(6, "  "), self.step(7, "output", "GENERIC"), "")
+        for agent in ("antigravity", None):
+            self.assertEqual(self.antigravity(path, agent), self.TEXT)
+        for reason in ("USER_CANCELED", "ERROR"):
+            self.assertIsNone(self.antigravity(path, terminationReason=reason))
+
+    def test_antigravity_never_repeats_an_earlier_turn(self):
+        self.start()
+        path = self.transcript(self.step(0, "Hi", "USER_INPUT"), self.step(1, "Old reply"),
+                               self.step(2, "Next", "USER_INPUT"), self.step(3, None, tool_calls=[{"name": "x"}]))
+        self.assertIsNone(self.antigravity(path))
+
+    def test_antigravity_shortened_reply_is_read_in_full(self):
+        self.start()
+        user, full = self.step(0, "Hi", "USER_INPUT"), "transcript_full.jsonl"
+        short = self.step(5, "Short", truncated_fields=["content"])
+        path = self.transcript(user, short)
+        self.assertEqual(self.antigravity(path), "Short")  # No full transcript
+        self.transcript(user, self.step(3, "Other"), self.step(5, self.TEXT), self.step(6, "Later"), name=full)
+        self.assertEqual(self.antigravity(path), self.TEXT)
+        self.transcript(user, self.step(3, "Other"), name=full)  # The same line, but another step
+        self.assertEqual(self.antigravity(path), "Short")
+        self.transcript(user, self.step(None, self.TEXT), name=full)
+        self.assertEqual(self.antigravity(path), self.TEXT)
+        self.transcript(user, self.step(5, self.TEXT), name=full)
+        self.transcript(user, self.step(5, "Short", truncated_fields=["tool_calls"]))
+        self.assertEqual(self.antigravity(path), "Short")  # Only something else was shortened
+
+    def test_silent_cases_still_answer_antigravity_and_gemini(self):
+        path = self.transcript(self.step(0, "Hi", "USER_INPUT"), self.step(1, "Reply"))
+        cases = (("antigravity", self.ALLOW, {"hookEventName": "Stop", "transcriptPath": str(path)}),
+                 ("gemini", b"{}", {"hook_event_name": "AfterAgent", "prompt_response": "Reply"}))
+
+        def silent(**options):
+            for agent, output, data in cases:
+                self.assertIsNone(self.spoken(**{"agent": agent, "output": output, "data": data, **options}), options)
+
+        silent()  # Voice off
+        agent_voice.turn_on("t4", "Lead")
+        silent()  # The app isn't running
+        self.start()
+        silent(terminal=None)
+        silent(terminal="t5")
+        silent(attended="0")
+        for data in (b"", b"not json", b"{}"):
+            silent(data=data)
+        self.assertIsNone(self.antigravity(path.with_name("missing.jsonl")))
+        self.assertIsNone(self.antigravity(self.transcript("{damaged", "not json", "[]", "null", "7", name="bad.jsonl")))
+        self.assertIsNone(self.antigravity(self.transcript(self.step(1, "Reply"), name="no-user.jsonl")))
+        self.assertIsNone(self.spoken(agent="gemini", output=b"{}", data={"prompt_response": "  "}))
 
 
 if __name__ == "__main__":

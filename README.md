@@ -51,7 +51,7 @@ The assistant keeps short, dated facts between calls: lasting goals, preferences
 - The saved facts are sent to OpenAI at the start of every call. Keep passwords, keys and card, bank or ID numbers out of the file. The app refuses to save some common kinds, but it cannot catch them all.
 
 ### Hearing one Herdr agent
-Click the speaker button on a Claude Code pane in Herdr to have that agent's replies read aloud in your chosen voice. This opens the app if needed. Click it again to turn it off, or click another agent's button to switch. The Call tab shows which agent is on.
+Click the speaker button on a Claude Code, Antigravity CLI, Codex CLI or Gemini CLI pane in Herdr to have that agent's replies read aloud in your chosen voice. This opens the app if needed. Click it again to turn it off, or click another agent's button to switch. The Call tab shows which agent is on.
 
 - Only one agent is read at a time, and it always starts off: closing the app turns it off, and so does the agent ending.
 - Reading a reply uses only ElevenLabs, not OpenAI or the microphone. The text of each reply is sent to ElevenLabs.
@@ -60,7 +60,20 @@ Click the speaker button on a Claude Code pane in Herdr to have that agent's rep
 - **Interrupt** stops a reading and **Replay reply** repeats the last one.
 - While an agent is on, its pane also has **Start call**, **Stop call**, **Interrupt** and **Replay reply** buttons. They press the same buttons in the app, so they are dimmed when those are. **Start call** turns on the microphone, as in the app. A press the app can't act on within 5 seconds is dropped. Turning the agent off doesn't end a call, so the app comes forward to show its Stop button.
 
-The Claude Code Stop hook (`speak.ps1`) passes replies to the app through `%LOCALAPPDATA%\WorkspaceVoice\agent-voice`, where each is deleted as soon as it is read. The buttons in Herdr use the same folder.
+Each agent runs `Agents/Scripts/speak.ps1` from a hook when it finishes a reply. The hook must be set up once in that agent's own settings:
+
+| Agent | Hook | Command ends with | Reply comes from |
+|---|---|---|---|
+| Claude Code | `Stop` | `speak.ps1` | `last_assistant_message` |
+| Antigravity CLI | `Stop` | `speak.ps1 -Agent antigravity` | the latest reply in the file at `transcriptPath` |
+| Codex CLI | `Stop` | `speak.ps1 -Agent codex` | `last_assistant_message` |
+| Gemini CLI | `AfterAgent` | `speak.ps1 -Agent gemini` | `prompt_response` |
+
+- **Codex CLI**: start it with `codex --no-daemon`, so its hooks run in the Herdr terminal, and approve the hook once with `/hooks`.
+- **Antigravity CLI**: a turn that was canceled or ended in an error is not read.
+- Always pass `-Agent` for Antigravity and Gemini. They expect an answer from the hook even while nothing is read aloud.
+
+The hook passes replies to the app through `%LOCALAPPDATA%\WorkspaceVoice\agent-voice`, where each is deleted as soon as it is read. The buttons in Herdr use the same folder.
 
 ### Alternative: Encrypted Settings File
 If environment variables are not set, the system will fall back to encrypted settings stored in:

@@ -28,6 +28,7 @@ KEEP_AGENT = "--keep-agent"  # Tells the app that it was opened for the agent in
 MUTEX = os.getenv("WORKSPACE_VOICE_MUTEX", r"Local\WorkspaceVoice")  # speak.ps1 looks for the same name
 TERMINAL = re.compile(r"t[0-9a-z]{1,15}")  # Terminals on other machines look like "vps/t7"
 LOCK_TIMEOUT = 5000  # Milliseconds
+SUPPORTED_AGENTS = frozenset({"claude-code", "antigravity", "codex", "gemini", "gemini-cli"})  # Names from hc ls
 BUTTONS = ("start", "stop", "interrupt", "replay")
 PRESS_LIMIT = 5  # Seconds a press in Herdr stays good, so the microphone never turns on late
 MARKS_LIMIT = 2000  # Characters of a paragraph searched for marks at once; keeps odd text from freezing the window
@@ -319,11 +320,14 @@ def list_terminals():
 
 
 def agent_gone(terminal):
-    """True only if Herdr answers and the terminal no longer runs Claude Code. Blocks, so call it off the main thread."""
+    """True only if Herdr answers and the terminal no longer runs a supported agent.
+
+    Blocks, so call it off the main thread.
+    """
     try:
         terminals = {item["address"]: item for item in json.loads(list_terminals())["terminals"]}
         found = terminals.get(terminal)
-        return found is None or found["agent"] != "claude-code" or found["state"] != "live"
+        return found is None or found.get("agent") not in SUPPORTED_AGENTS or found.get("state") != "live"
     except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
         return False
 

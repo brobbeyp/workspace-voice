@@ -38,6 +38,7 @@ class App:
         self.test_results = tk.StringVar()
         self.input = tk.StringVar()
         self.output = tk.StringVar()
+        self.picker_voices = {}  # Dropdown label to voice ID, as last opened
         root.title("Workspace Voice")
         root.minsize(660, 430)  # "Mic disconnected · retrying" needs 655 at 100% scaling
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -148,8 +149,6 @@ class App:
                 self.voice_note_label.grid()
             else:
                 self.voice_note_label.grid_remove()
-        elif name == "voice_options":
-            self.voice_picker.configure(values=value)
         elif name == "input_options":
             self.input_picker.configure(values=value)
         elif name == "output_options":
@@ -195,13 +194,16 @@ class App:
         self.tabs.select(self.settings_tab)
 
     def fill_voice_picker(self):
-        """Fill the dropdown only as it opens."""
-        self.engine.fill_voice_options()
+        """Fill the dropdown only as it opens. Tk selects by row number, so changing the
+        values under an open list would make a click pick a different voice."""
+        options = self.engine.state["voice_options"]
+        self.picker_voices = {option["label"]: option["id"] for option in options}
+        self.voice_picker.configure(values=list(self.picker_voices))
 
     def choose_voice(self, event=None):
         label = self.voice_choice.get()
         self.voice_picker.selection_clear()
-        self.engine.choose_voice(label)
+        self.engine.choose_voice(self.picker_voices[label])
 
     def open_log(self):
         try:

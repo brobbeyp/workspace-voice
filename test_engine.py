@@ -149,7 +149,7 @@ class WithoutAWindowTests(EngineTest):
             self.assertIn(name, snapshot)
         self.assert_private(app)
         snapshot["voice_options"].append("changed")
-        self.assertEqual(app.state["voice_options"], [])
+        self.assertEqual(app.state["voice_options"], [{"id": "one", "label": "one"}])
 
     def test_unavailable_device_and_log_are_told(self):
         app = self.engine({**SAVED, "input": ["USB mic", "MME"]})
@@ -159,6 +159,17 @@ class WithoutAWindowTests(EngineTest):
         self.assertIn("unavailable", snapshot["device_notice"])
         app.log_unavailable()
         self.assertEqual(app.state["settings_status"], "Could not write the local diagnostic log.")
+
+    def test_saving_clears_the_device_notice_only_once_no_device_is_unavailable(self):
+        app = self.engine({**SAVED, "input": ["USB mic", "MME"], "output": ["USB speakers", "MME"]})
+        notice = app.snapshot()["device_notice"]
+        microphone, speakers = "USB mic · MME (unavailable)", "USB speakers · MME (unavailable)"
+        for selected, expected in (((microphone, "Windows default"), notice),
+                                   (("Windows default", speakers), notice),
+                                   (("Windows default", "Windows default"), "")):
+            with self.subTest(selected=selected):
+                self.assertTrue(app.save("", "", "one", *selected))
+                self.assertEqual(app.snapshot()["device_notice"], expected)
 
     def test_changes_are_reported_as_they_happen(self):
         app = self.engine()
@@ -231,8 +242,7 @@ class KeyTests(EngineTest):
         for stored in (SAVED, {**SAVED, "keys_confirmed": True}, {**SAVED, "keys_confirmed": False}):
             app = self.engine(stored, windows=True)
             app.voices = {"one": "Ann", "two": "Bob"}
-            app.fill_voice_options()
-            app.choose_voice("Bob")
+            app.choose_voice("two")
             self.assertEqual(self.on_disk(), {**stored, "voice": "two"})
 
     def test_a_marker_must_be_true_or_false(self):
@@ -270,6 +280,19 @@ class KeyTests(EngineTest):
 
 
 class VoiceListTests(EngineTest):
+    def test_snapshot_alone_is_enough_to_pick_a_voice(self):
+        app = self.engine()
+        snapshot = app.snapshot()
+        self.assertEqual((snapshot["voice_choice"], snapshot["voice_options"]), ("one", [{"id": "one", "label": "one"}]))
+        changes = {}
+        app.changed = changes.__setitem__
+        app.voices_loaded(app.voice_request, [("one", "Ann"), ("two", "Bob")], None)
+        snapshot = app.snapshot()
+        self.assertEqual(snapshot["voice_options"], [{"id": "one", "label": "Ann"}, {"id": "two", "label": "Bob"}])
+        self.assertEqual(changes["voice_options"], snapshot["voice_options"])
+        app.choose_voice(snapshot["voice_options"][1]["id"])
+        self.assertEqual((self.on_disk()["voice"], app.snapshot()["voice_choice"]), ("two", "Bob"))
+
     def test_a_new_key_loads_even_while_a_list_is_on_its_way(self):
         app = self.engine()
         with patch("engine.threading.Thread") as thread:

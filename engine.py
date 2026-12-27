@@ -33,6 +33,7 @@ CLOSE_TIMEOUT = 3  # Longest the window or a new call waits for a cut reading to
 AGENT_ENDED = "The agent is no longer running, so nothing was sent."
 
 DEFAULT_VOICE = "nCS9KsZnxxk2JLwnb4tJ"
+DEVICE_NOTICE = "A saved audio device is unavailable. Reconnect it or choose Windows default."
 # For each service: its name in the settings file, its Windows variable, and its name in messages
 KEYS = {"openai": ("openai_key", "OPENAI_API_KEY", "OpenAI"),
         "eleven": ("eleven_key", "ELEVEN_LABS_API_KEY", "ElevenLabs")}
@@ -139,7 +140,6 @@ class Engine:
         self.voice_id = self.saved["voice"]
         self.show(voice=self.voice_id)
         self.voices = None  # Voice ID to name, once ElevenLabs has listed them
-        self.voice_options = {}  # Dropdown label to voice ID, as last opened
         self.voice_request = 0
         self.key_test = 0  # The newest test of the keys; older results are ignored
         self.default_devices = default_devices or {}
@@ -161,6 +161,7 @@ class Engine:
         self.memory = MemoryStore()
         self.inputs = self.device_options("input", devices, host_apis, "max_input_channels")
         self.outputs = self.device_options("output", devices, host_apis, "max_output_channels")
+        self.show_voice()
         self.show_keys()
         self.show_devices()
 
@@ -243,10 +244,9 @@ class Engine:
         if selected is None:
             selected = f"{saved[0]} · {saved[1]} (unavailable)"
             options[selected] = (None, saved)
-            notice = "A saved audio device is unavailable. Reconnect it or choose Windows default."
-            self.show(settings_status=notice, device_notice=notice)
+            self.show(settings_status=DEVICE_NOTICE, device_notice=DEVICE_NOTICE)
             if self.state["status"] == "Ready to start":
-                self.show(status=notice)
+                self.show(status=DEVICE_NOTICE)
         self.show(**{f"{direction}_options": list(options), f"{direction}_selected": selected or "Windows default"})
         return options
 
@@ -276,6 +276,9 @@ class Engine:
         with self.voice_lock:
             self.voice_id = candidate
         self.show(voice=candidate, input_selected=input_label, output_selected=output_label)
+        chosen = (self.inputs[input_label], self.outputs[output_label])
+        unavailable = any(index is None and identity is not None for index, identity in chosen)
+        self.show(device_notice=DEVICE_NOTICE if unavailable else "")
         self.show_keys()
         self.show_devices()
         if self.key("eleven") != previous_key:
@@ -340,24 +343,19 @@ class Engine:
             options = {current + suffix: current, **options}
         return options
 
-    def fill_voice_options(self):
-        """Called only as the dropdown opens. Tk selects by row number, so changing the
-        values under an open list would make a click pick a different voice."""
-        self.voice_options = self.latest_voice_options()
-        self.show(voice_options=list(self.voice_options))
-
     def show_voice(self):
-        """Match the closed dropdown and the last-audio label to the voice in use and the known names."""
+        """Match the voice list, the chosen voice and the last-audio label to the voice in use and the known names."""
         current = self.current_voice()
-        self.show(voice_choice=next(label for label, voice in self.latest_voice_options().items() if voice == current))
+        options = self.latest_voice_options()
+        self.show(voice_options=[{"id": voice, "label": label} for label, voice in options.items()],
+                  voice_choice=next(label for label, voice in options.items() if voice == current))
         if self.spoken_voice_id is None:
             self.show(spoken_voice="No audio played yet")
         else:
             self.show(spoken_voice=f"Last audio voice: {self.voice_name(self.spoken_voice_id) or self.spoken_voice_id}")
 
-    def choose_voice(self, label):
-        """Use and save the voice picked from the dropdown, and nothing else."""
-        candidate = self.voice_options[label]
+    def choose_voice(self, candidate):
+        """Use and save the voice with this ID, picked from the list, and nothing else."""
         if candidate == self.current_voice():
             self.show_voice()  # The row may have been labelled before the names loaded
             return

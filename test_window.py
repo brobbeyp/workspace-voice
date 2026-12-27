@@ -60,7 +60,12 @@ class WindowTest(test_engine.EngineTest):
 
         host = window.Host(engine, choice=self.choice)
         self.destroyed = threading.Event()
-        host.start(self.destroyed.set)
+
+        def destroy():  # As pywebview does: closing by code asks on_closing too
+            if host.on_closing():
+                self.destroyed.set()
+
+        host.start(destroy)
         self.addCleanup(host.stop)
         if wait:
             self.until(lambda: host.fields.get("preview_enabled") or host.gone)
@@ -277,6 +282,13 @@ class StartupTests(WindowTest):
         self.release.set()
         self.assertTrue(host.stop())
         self.assertTrue(self.engines[0].stop.is_set())  # An engine that came later was closed too
+
+    def test_an_overtaken_click_saves_nothing(self):
+        host = self.host()
+        host.api.show_conversation(False, 2)
+        with patch("window.save_choice", side_effect=OSError):
+            self.assertEqual(host.api.show_conversation(True, 1), {"chat": 2, "shown": False})
+        self.assertEqual(self.state(host)["chat_note"], "")
 
     def test_the_start_limit_also_counts_while_the_engine_starts_or_has_failed(self):
         def fail():

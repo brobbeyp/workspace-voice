@@ -274,6 +274,7 @@ class Host:
         self.timed_out = False
         self.window_gone = False  # The GUI loop has ended, or never started
         self.destroying = False
+        self.may_close = False  # The app itself is closing the window now
         self.saves = 0
         self.settings_wanted = 0
         self.microphones = (0, None, {})  # Request number, call token and label to device
@@ -299,7 +300,7 @@ class Host:
     def on_closing(self):
         """The window's X. Returns False to hold the window while the engine stops."""
         with self.view:
-            if self.closed or self.gone or not self.thread.is_alive():
+            if self.may_close or self.closed or self.gone or not self.thread.is_alive():
                 return True
             self.closing.set()
             self.view.notify_all()
@@ -366,12 +367,16 @@ class Host:
 
     def show_conversation(self, shown, click):
         with self.view:  # At once, even while an earlier choice is still being saved
+            if click < self.chat:
+                return {"chat": self.chat, "shown": self.shown}
             if click > self.chat:
                 self.chat, self.shown = click, shown
                 self.start_over()
         with self.choosing:  # Each call saves the newest choice, so the file ends up with it
+            with self.view:
+                newest = self.shown
             try:
-                save_choice(self.choice, self.shown)
+                save_choice(self.choice, newest)
             except Exception as error:
                 LOG.warning("The conversation choice could not be saved: %s", type(error).__name__)
                 self.set("chat_note", NOT_REMEMBERED)
@@ -506,6 +511,7 @@ class Host:
             self.set("setup", not (engine.key("openai") and engine.key("eleven")))
             self.set("preview_enabled", engine.can_preview())
             self.ready = True
+            self.view.notify_all()
 
     def run(self):
         engine = None
@@ -573,6 +579,7 @@ class Host:
         while self.calls and time.monotonic() < deadline:
             time.sleep(0.02)
         time.sleep(0.2)  # For the last answers to reach the page
+        self.may_close = True
         self.attempt("Window close", self.destroy)
 
 

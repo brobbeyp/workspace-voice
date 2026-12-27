@@ -443,8 +443,9 @@ async function toggleChat() {
   // The result changes nothing here: the next answer has the new choice. A call that failed is made again,
   // unless there was a newer click, so that Python ends up with what the page shows.
   while (click === chatFrom && !ended) {
-    const result = await Promise.resolve(api.show_conversation(show, click)).catch(() => null);
-    if (result) return;
+    try {
+      if (await api.show_conversation(show, click)) return;
+    } catch { /* Asked again below */ }
     await pause();
   }
 }
@@ -573,7 +574,7 @@ async function follow() {
       const answer = await api.changes(since);
       if (!answer) throw new Error("No answer");
       if (answer.starting) { // There is no state yet
-        setText($("status"), "Still starting. If this takes long, close the window and open it again.");
+        if (!answer.closed && !answer.gone) setText($("status"), "Still starting. If this takes long, close the window and open it again.");
       } else {
         since = answer.number;
         apply(answer);

@@ -838,7 +838,7 @@ class App:
                 self.next_check = time.monotonic() + AGENT_CHECK
                 if value and self.talk is not None:
                     self.agent_left(AGENT_ENDED, GONE)
-                elif value and self.worker is None:
+                elif value and self.worker is None and self.status.get() != AGENT_ENDED:  # Which says more
                     self.status.set("The agent is no longer running, so its voice is off.")
             elif name == "memory":
                 self.memory_note.set(value)

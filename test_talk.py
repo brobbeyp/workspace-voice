@@ -412,6 +412,16 @@ class AgentChangeTests(TalkWindowTest):
         self.over()
         self.assertIn("turned off", self.app.status.get())
 
+    def test_a_late_check_keeps_the_reason(self):
+        self.start_talking()
+        self.program = "pwsh.exe"
+        self.app.check_agent("t4")
+        self.app.watch_agent()
+        self.over()
+        self.app.events.put(("agent_checked", True))  # As when it arrives after the message has ended
+        self.settle(0.1)
+        self.assertEqual(self.app.status.get(), "The agent is no longer running, so nothing was sent.")
+
     def test_while_becoming_text(self):
         for reason, change in self.CHANGES:
             agent_voice.turn_on("t4", "Lead")

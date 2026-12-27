@@ -15,19 +15,20 @@ const state = {};
 const entries = new Map(); // Entry number to its element
 let api = null;
 
-// Whether the conversation is shown: unknown until Python says. An answer from before the newest
-// change of that choice has a lower "chat" number, and its conversation text is not used.
+// Whether the conversation is shown: unknown until Python says, and after that only a click changes it.
+// Clicks are numbered. An answer's "chat" is the newest click Python knew, and the conversation text of
+// one made before the newest click is not used, whatever order answers and results arrive in.
 let shown = null;
 let chatFrom = 0;
-let refetch = false;
+let chatKnown = false; // An answer made since the newest click has arrived
 let stick = true; // The conversation is scrolled to the bottom
 
 let page = "call";
 let setup = 0; // The step of the first-time setup, or 0
-let started = false; // The first answer has arrived
+let started = false; // The first answer with the state has arrived
+let ended = false; // The engine has ended, so nothing works any more
 let settingsWanted = 0;
 let saving = null; // The save waiting for its result
-let leaveAsked = false;
 const touched = { voice: false, input: false, output: false };
 const removed = { openai: false, eleven: false };
 let useId = false;
@@ -105,6 +106,7 @@ function apply(answer) {
   const changes = answer.state;
   if (current) {
     chatFrom = answer.chat;
+    chatKnown = true;
     if (shown !== answer.shown) {
       shown = answer.shown;
       stick = true;
@@ -125,22 +127,37 @@ function apply(answer) {
     if (state.setup) openSettings(1);
   }
   render();
-  if (answer.gone) {
-    $("gone").textContent = "The app stopped working. Close the window and open it again.";
-    $("gone").hidden = false;
-    for (const element of document.querySelectorAll("button, select, input")) element.disabled = true;
-  }
+}
+
+function showEnded() {
+  ended = true;
+  $("gone").textContent = `The app ${started ? "stopped working" : "could not start"}. Close the window and open it again.`;
+  $("gone").hidden = false;
+  $("state").dataset.phase = "problem";
+  setText($("state-word"), PHASES.problem);
+  $("state-word").removeAttribute("aria-hidden");
+  setText($("status"), "");
+  $("meter-level").style.transform = "scaleX(0)";
+  for (const element of document.querySelectorAll("button, select, input")) element.disabled = true;
 }
 
 // The call screen
 
 // Fill a list, but never change one that may be open under the pointer. Returns false if it must wait.
-function fill(select, options) {
+// With "missing", what is chosen in it stays, marked with that text if it is no longer among the options,
+// so that what is saved is always what is shown.
+function fill(select, options, missing) {
+  const chosen = missing ? select.selectedOptions[0] : undefined;
+  const value = chosen && chosen.value;
+  if (chosen && !options.some(([known]) => known === value)) {
+    options = [...options, [value, chosen.text.endsWith(missing) ? chosen.text : chosen.text + missing]];
+  }
   const key = JSON.stringify(options);
   if (select.dataset.key === key) return true;
   if (document.activeElement === select && select.options.length) return false;
   select.textContent = "";
-  for (const [value, label] of options) select.append(new Option(label, value));
+  for (const [known, label] of options) select.append(new Option(label, known));
+  if (chosen) select.value = value;
   select.dataset.key = key;
   return true;
 }
@@ -150,10 +167,16 @@ function voiceOptions() {
 }
 
 function renderCall() {
+  if (ended) return;
   const phase = state.phase || "ready";
+  const word = PHASES[phase] || phase;
   $("state").dataset.phase = phase;
-  setText($("state-word"), PHASES[phase] || phase);
+  setText($("state-word"), word);
   setText($("status"), state.status);
+  // A status that only repeats the state is not drawn, but keeps its place and is the one screen readers get
+  const repeats = (state.status || "").replace(/[….\s]+$/, "").toLowerCase() === word.toLowerCase();
+  $("status").classList.toggle("repeats", repeats);
+  $("state-word").setAttribute("aria-hidden", String(repeats));
 
   const intent = state.talk_label === "Send" ? "send" : state.stop_enabled ? "end" : "start";
   $("main").dataset.intent = intent;
@@ -179,13 +202,13 @@ function renderCall() {
     $("call").classList.toggle("chat-hidden", !shown);
     setText($("toggle-chat"), shown ? "Hide conversation" : "Show conversation");
     setText($("chat-title"), shown ? "Conversation" : "Conversation hidden");
-    $("empty").hidden = !shown || entries.size > 0;
+    $("empty").hidden = !shown || !chatKnown || entries.size > 0;
     if (shown && stick) $("entries").scrollTop = $("entries").scrollHeight;
   }
   note($("chat-note"), state.chat_note);
 
   $("unsent").hidden = !state.has_unsent;
-  setText($("unsent-label"), shown ? "Not sent. You can copy your words:"
+  setText($("unsent-label"), shown ? state.unsent_reason || "Not sent. You can copy your words:"
     : "A message was not sent. Show the conversation to copy it.");
   note($("unsent-text"), shown ? state.unsent : "");
   note($("memory-warnings"), state.memory_warnings);
@@ -203,6 +226,7 @@ function renderCall() {
   setText($("spoken-voice"), state.spoken_voice);
   setText($("memory-changes"), [state.memory_changes, state.memory_warnings].filter(Boolean).join("\n")
     || "No changes to report.");
+  $("open-memory").disabled = false;
   $("reconnect").disabled = !state.reconnect_enabled;
   renderMicrophones();
 }
@@ -262,6 +286,7 @@ function dirty() {
 }
 
 function renderSettings() {
+  if (ended) return;
   const keys = state.keys || {};
   const saved = state.saved_keys || {};
   for (const service of SERVICES) {
@@ -277,11 +302,14 @@ function renderSettings() {
     setText(box.querySelector(".result"), state[`${service}_test`]);
   }
 
-  if (fill($("settings-voice"), voiceOptions()) && !touched.voice) $("settings-voice").value = state.voice;
+  if (fill($("settings-voice"), voiceOptions(), touched.voice && " (not in your voice list)") && !touched.voice) {
+    $("settings-voice").value = state.voice;
+  }
   if (!touched.voice) $("voice-id").value = state.voice || "";
   for (const [name, options, selected] of [["input", state.input_options, state.input_selected],
     ["output", state.output_options, state.output_selected]]) {
-    if (fill($(name), (options || []).map((label) => [label, label])) && !touched[name]) $(name).value = selected;
+    const labels = (options || []).map((label) => [label, label]);
+    if (fill($(name), labels, touched[name] && " (unavailable)") && !touched[name]) $(name).value = selected;
   }
   $("settings-voice").hidden = useId;
   $("voice-id").hidden = !useId;
@@ -335,7 +363,6 @@ function leaveSettings() {
   clearForm();
   setup = 0;
   page = "call";
-  leaveAsked = false;
   $("confirm").hidden = true;
   $("settings").hidden = true;
   $("call").hidden = false;
@@ -378,10 +405,11 @@ async function decodeSample() {
   decoded = number;
   try {
     const mp3 = await api.preview_sample(number);
-    if (!mp3) return;
+    if (!mp3) throw new Error("No sample");
     const bytes = Uint8Array.from(atob(mp3), (character) => character.charCodeAt(0));
     const audio = await new OfflineAudioContext(1, 1, RATE).decodeAudioData(bytes.buffer);
     const length = Math.min(audio.length, 30 * RATE);
+    if (!length || !audio.numberOfChannels) throw new Error("No sound");
     const channels = Array.from({ length: audio.numberOfChannels }, (_, index) => audio.getChannelData(index));
     const samples = new DataView(new ArrayBuffer(length * 2));
     for (let index = 0; index < length; index += 1) {
@@ -397,7 +425,7 @@ async function decodeSample() {
     }
     await api.preview_play(number, btoa(text));
   } catch {
-    await api.preview_failed(number);
+    await api.preview_failed(number); // Python ignores this for an older preview
   }
 }
 
@@ -406,13 +434,19 @@ async function decodeSample() {
 async function toggleChat() {
   const show = !shown;
   chatFrom += 1; // Nothing that is already on its way counts
+  const click = chatFrom;
+  chatKnown = false;
   shown = show;
   stick = true;
   if (!show) purge();
   render();
-  const result = await api.show_conversation(show);
-  if (result) chatFrom = result.chat;
-  refetch = true;
+  // The result changes nothing here: the next answer has the new choice. A call that failed is made again,
+  // unless there was a newer click, so that Python ends up with what the page shows.
+  while (click === chatFrom && !ended) {
+    const result = await Promise.resolve(api.show_conversation(show, click)).catch(() => null);
+    if (result) return;
+    await pause();
+  }
 }
 
 function listMicrophones() {
@@ -450,7 +484,6 @@ function connect() {
       leaveSettings();
       return;
     }
-    leaveAsked = true;
     $("confirm").hidden = false;
     $("confirm-keep").focus();
   });
@@ -529,20 +562,27 @@ function connect() {
   });
 }
 
+function pause() {
+  return new Promise((resolve) => { setTimeout(resolve, 500); });
+}
+
 async function follow() {
   let since = null;
   for (;;) {
-    if (refetch) since = null;
-    refetch = false;
     try {
       const answer = await api.changes(since);
       if (!answer) throw new Error("No answer");
-      since = answer.number;
-      apply(answer);
+      if (answer.starting) { // There is no state yet
+        setText($("status"), "Still starting. If this takes long, close the window and open it again.");
+      } else {
+        since = answer.number;
+        apply(answer);
+      }
+      if (answer.gone) showEnded();
       if (answer.closed || answer.gone) return;
     } catch {
       since = null;
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      await pause();
     }
   }
 }

@@ -44,7 +44,7 @@ class WindowTest(test_engine.EngineTest):
             self.addCleanup(change.stop)
         self.answers = []  # Everything the page was told
 
-    def host(self, saved=test_engine.SAVED, windows=False, load=True, make=None):
+    def host(self, saved=test_engine.SAVED, windows=False, load=True, make=None, wait=True):
         if saved is not None:
             test_engine.settings.save_settings(saved, self.path)
         if windows:
@@ -52,15 +52,18 @@ class WindowTest(test_engine.EngineTest):
         self.engines = []
 
         def engine(**options):
+            if make is not None:
+                make()
             made = Engine(test_engine.DEVICES, [{"name": "MME"}], **options)
             self.engines.append(made)
             return made
 
-        host = window.Host(make or engine, choice=self.choice)
+        host = window.Host(engine, choice=self.choice)
         self.destroyed = threading.Event()
         host.start(self.destroyed.set)
         self.addCleanup(host.stop)
-        self.until(lambda: host.fields.get("preview_enabled") or host.gone)
+        if wait:
+            self.until(lambda: host.fields.get("preview_enabled") or host.gone)
         if load:
             self.ask(host)
         return host
@@ -121,7 +124,8 @@ class ApiTests(WindowTest):
         self.assertEqual(queued, [])  # They take no argument, so one is refused
         for value in junk:
             host.api.press(value)
-            host.api.show_conversation(value if value is not True else 1)
+            host.api.show_conversation(value if value is not True else 1, 1)
+            host.api.show_conversation(False, value)
             self.assertIsNone(host.api.save(value))
             self.assertIsNone(host.api.save({**UNTOUCHED, "voice": value}) if value != "" else None)
             host.api.test_key(value, "typed-secret")
@@ -137,6 +141,8 @@ class ApiTests(WindowTest):
         self.assertIsNone(host.api.save({**UNTOUCHED, "extra": "x"}))
         for data in ("", "not base64!", "AAA", base64.b64encode(b"x").decode(), "A" * 2_000_000):
             host.api.preview_play(1, data)
+        for click in (0, -1):
+            host.api.show_conversation(False, click)
         host.api.press("start", "more")
         self.assertEqual(queued, [])
         self.assertFalse(self.choice.exists())
@@ -208,6 +214,98 @@ class EngineThreadTests(WindowTest):
         self.assertIs(host.on_closing(), True)
         self.assertFalse(self.destroyed.is_set())  # The page stays to say so
         self.assertTrue(self.engines[0].stop.is_set())  # The engine was still closed
+
+
+class StartupTests(WindowTest):
+    """What the page is told, and closing, while the engine is still starting or could not start."""
+
+    def slow(self):
+        """Something for make that holds the engine's start until it is released."""
+        self.release = threading.Event()
+        self.addCleanup(self.release.set)
+        return lambda: self.release.wait(10)
+
+    def test_a_page_that_asks_early_gets_no_state_until_all_of_it_is_there(self):
+        host = self.host({"openai_key": "saved-openai-key"}, make=self.slow(), load=False, wait=False)
+        real = host.set
+
+        def set_slowly(name, value):
+            time.sleep(0.002)
+            real(name, value)
+
+        host.set = set_slowly
+        started = time.monotonic()
+        self.assertEqual(self.ask(host), {"starting": True, "gone": False, "closed": False})
+        self.assertGreater(time.monotonic() - started, 0.8)  # It waits, rather than have the page ask nonstop
+        self.release.set()
+        answer = self.ask(host)
+        while answer.get("starting"):
+            answer = self.ask(host)
+        self.assertTrue(answer["full"])
+        self.assertEqual(set(answer["state"]),
+                         window.ENGINE_FIELDS | {"chat_note", "setup", "preview_enabled", "has_unsent"})
+        self.assertIs(answer["state"]["setup"], True)
+        self.assert_private()
+
+    def test_an_engine_that_cannot_start_is_said_at_once(self):
+        def fail():
+            release.wait(10)
+            raise RuntimeError("typed-secret")
+
+        release = threading.Event()
+        host = self.host(make=fail, load=False, wait=False)
+        threading.Timer(0.2, release.set).start()
+        started = time.monotonic()
+        self.assertEqual(self.ask(host), {"starting": True, "gone": True, "closed": False})
+        self.assertLess(time.monotonic() - started, 0.8)
+        self.assertIs(host.on_closing(), True)
+        self.assertFalse(self.destroyed.is_set())  # The page stays to say so
+        self.assertIn("RuntimeError", self.log.getvalue())
+        self.assert_private()
+
+    def test_the_window_closes_while_the_engine_is_still_starting(self):
+        host = self.host(make=self.slow(), load=False, wait=False)
+        told = []
+        waiting = threading.Thread(target=lambda: told.append(self.ask(host)), daemon=True)
+        waiting.start()
+        self.until(lambda: host.calls)
+        self.assertIs(host.on_closing(), False)  # Held until the waiting call is answered
+        self.assertTrue(self.destroyed.wait(3))
+        self.assertFalse(waiting.is_alive())
+        self.assertEqual(told, [{"starting": True, "gone": False, "closed": True}])
+        self.assertEqual(self.engines, [])
+        self.release.set()
+        self.assertTrue(host.stop())
+        self.assertTrue(self.engines[0].stop.is_set())  # An engine that came later was closed too
+
+    def test_the_start_limit_also_counts_while_the_engine_starts_or_has_failed(self):
+        def fail():
+            raise RuntimeError
+
+        for make in (self.slow(), fail):
+            with patch("window.START_LIMIT", 0.1):
+                host = self.host(make=make, load=False, wait=False)
+                self.assertTrue(self.destroyed.wait(3))
+            self.assertTrue(host.timed_out)
+
+    def test_a_slow_engine_is_not_taken_for_a_page_that_did_not_load(self):
+        with patch("window.START_LIMIT", 0.1), patch("window.WAIT", 0.05):
+            host = self.host(make=self.slow(), wait=False)
+            self.assertFalse(self.destroyed.wait(0.4))
+            self.release.set()
+            self.until(lambda: "state" in self.ask(host))
+        self.assertFalse(host.timed_out)
+
+    def test_an_engine_that_ends_while_closing_does_not_hold_the_window(self):
+        host = self.host()
+
+        def end(engine):
+            self.assertIs(host.on_closing(), False)
+            raise KeyboardInterrupt
+
+        host.actions.put(end)
+        self.assertTrue(self.destroyed.wait(5))
+        self.assertTrue(host.gone)
 
 
 class ChangeTests(WindowTest):
@@ -441,18 +539,58 @@ class ChoiceTests(WindowTest):
     def test_the_choice_is_kept_for_the_next_window(self):
         host = self.host()
         self.assertIs(self.ask(host)["shown"], True)
-        self.assertEqual(host.api.show_conversation(False), {"chat": 1, "shown": False})
+        self.assertEqual(host.api.show_conversation(False, 1), {"chat": 1, "shown": False})
         self.assertIs(self.ask(self.host())["shown"], False)
 
     def test_an_unsaved_choice_still_applies_and_says_so(self):
         host = self.host()
         with patch("window.save_choice", side_effect=OSError):
-            host.api.show_conversation(False)
+            host.api.show_conversation(False, 1)
         answer = self.ask(host)
         self.assertFalse(answer["shown"])
         self.assertIn("won't be remembered", answer["state"]["chat_note"])
-        host.api.show_conversation(True)
+        host.api.show_conversation(True, 2)
         self.assertEqual(self.state(host)["chat_note"], "")
+
+    def test_an_overtaken_click_changes_nothing(self):
+        host = self.host()
+        self.assertEqual(host.api.show_conversation(False, 3), {"chat": 3, "shown": False})
+        self.assertEqual(host.api.show_conversation(True, 2), {"chat": 3, "shown": False})
+        self.assertIs(self.ask(host)["shown"], False)
+        self.assertIs(window.load_choice(self.choice), False)
+        self.assertEqual(host.api.show_conversation(False, 3), {"chat": 3, "shown": False})  # Asked again
+
+    def test_hiding_does_not_wait_for_an_earlier_choice_to_be_saved(self):
+        host = self.host()
+        saving, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        real = window.save_choice
+
+        def slowly(path, shown):
+            if not saving.is_set():
+                saving.set()
+                release.wait(10)
+            real(path, shown)
+
+        with patch("window.save_choice", slowly):
+            clicks = [threading.Thread(target=host.api.show_conversation, args=click, daemon=True)
+                      for click in ((True, 1), (False, 2))]
+            clicks[0].start()
+            self.assertTrue(saving.wait(5))
+            clicks[1].start()
+            self.until(lambda: host.chat == 2)
+            answer = self.ask(host)
+            self.assertEqual((answer["chat"], answer["shown"]), (2, False))
+            release.set()
+            for click in clicks:
+                click.join(5)
+        self.assertIs(window.load_choice(self.choice), False)
+
+    def test_any_failure_to_save_the_choice_is_said(self):
+        host = self.host()
+        with patch("window.save_choice", side_effect=RuntimeError):
+            self.assertEqual(host.api.show_conversation(False, 1), {"chat": 1, "shown": False})
+        self.assertIn("won't be remembered", self.state(host)["chat_note"])
 
 
 class HiddenTests(WindowTest):
@@ -481,7 +619,7 @@ class HiddenTests(WindowTest):
         self.arrive(host, "before")
         self.assertIn(self.PRIVATE, json.dumps(self.ask(host)))
         number = self.ask(host)["number"]
-        host.api.show_conversation(False)
+        host.api.show_conversation(False, 1)
         del self.answers[:]
         for since in (None, number, 0):
             answer = self.ask(host, since)
@@ -492,12 +630,12 @@ class HiddenTests(WindowTest):
         answer = self.ask(host, answer["number"])
         self.ask(host)
         self.assertNotIn(self.PRIVATE, "".join(self.answers))
-        self.assertIsNone(host.api.show_conversation("yes"))
+        self.assertIsNone(host.api.show_conversation("yes", 2))
         self.event(host, ("memory", "Memory is 90% full. Click Open memory to trim it."))
         self.assertEqual(self.state(host)["memory_warnings"], "Memory is 90% full. Click Open memory to trim it.")
         self.assertNotIn(self.PRIVATE, "".join(self.answers))
         self.event(host, ("memory", f"Remembered: {self.PRIVATE} last"))
-        host.api.show_conversation(True)
+        host.api.show_conversation(True, 2)
         shown = json.dumps(self.ask(host))
         for words in ("said before", "reply before", "agent before", "said during", "reply during", "agent during",
                       "unsent during"):
@@ -509,7 +647,7 @@ class HiddenTests(WindowTest):
         host = self.host()
         self.until(lambda: host.fields["refresh_enabled"][1])
         number = self.ask(host)["number"]
-        threading.Timer(0.2, lambda: host.api.show_conversation(False)).start()
+        threading.Timer(0.2, lambda: host.api.show_conversation(False, 1)).start()
         self.ask(host, number)
         self.arrive(host, "after")
         self.ask(host, number)

@@ -133,7 +133,7 @@ class ConversationTests(PageTest):
         self.page.evaluate("window.results.show_conversation = {chat: 1, shown: false}")
         self.page.locator("#toggle-chat").focus()
         self.page.keyboard.press("Enter")
-        self.assertEqual(self.calls("show_conversation"), [[False]])
+        self.assertEqual(self.calls("show_conversation"), [[False, 1]])
         self.assertNotIn(WORDS, self.held())
         expect(self.page.locator("#unsent-label")).to_have_text(
             "A message was not sent. Show the conversation to copy it.")
@@ -154,6 +154,70 @@ class ConversationTests(PageTest):
         self.send({"meter": 0.5}, chat=1, shown=False, wait=False)
         expect(self.page.locator("#meter-level")).to_have_attribute("style", "transform: scaleX(0.707107);")
         self.assertNotIn(WORDS, self.held())
+
+    def test_no_order_of_quick_clicks_and_answers_brings_text_back(self):
+        self.open(self.PRIVATE, self.ENTRIES)
+        self.page.evaluate('''() => {
+            window.clicks = [];
+            window.pywebview.api.show_conversation = (shown, click) => {
+                window.calls.push(["show_conversation", shown, click]);
+                return new Promise((resolve, reject) => window.clicks.push({ resolve, reject }));
+            };
+        }''')
+        toggle = self.page.locator("#toggle-chat")
+        for _ in range(3):  # Hide, Show, Hide, each before Python has answered the one before
+            toggle.click()
+        self.assertEqual(self.calls("show_conversation"), [[False, 1], [True, 2], [False, 3]])
+        self.assertNotIn(WORDS, self.held())
+        # What was made before, between and after the first two clicks arrives late, as do their results
+        for chat, result in ((0, 1), (2, 0), (2, None)):
+            if result is not None:
+                self.page.evaluate("([index, shown]) => window.clicks[index].resolve({chat: index + 1, shown})",
+                                   [result, result == 1])
+            self.send(self.PRIVATE, self.ENTRIES, full=True, chat=chat)
+            self.assertNotIn(WORDS, self.held())
+            expect(toggle).to_have_text("Show conversation")
+        self.page.evaluate("window.clicks[2].resolve({chat: 3, shown: false})")
+        self.send({"meter": 0.5, "has_unsent": True}, full=True, chat=3, shown=False)
+        self.assertNotIn(WORDS, self.held())
+        toggle.click()  # Only this brings it back
+        self.assertEqual(self.calls("show_conversation")[-1], [True, 4])
+        self.send(self.PRIVATE, self.ENTRIES, full=True, chat=3, shown=False)
+        self.assertNotIn(WORDS, self.held())
+        expect(self.page.locator("#empty")).to_be_hidden()  # Not "nothing said" while it is on its way
+        self.send(self.PRIVATE, self.ENTRIES, full=True, chat=4)
+        expect(self.page.locator(".entry")).to_have_count(2)
+
+    def test_a_failed_toggle_stays_hidden_and_is_asked_again(self):
+        self.open(self.PRIVATE, self.ENTRIES)
+        self.page.evaluate('''() => {
+            const results = [() => null, () => { throw new Error("bridge"); }, () => ({ chat: 1, shown: false })];
+            window.pywebview.api.show_conversation = async (...click) => {
+                window.calls.push(["show_conversation", ...click]);
+                return results.shift()();
+            };
+        }''')
+        self.page.locator("#toggle-chat").click()
+        self.send(self.PRIVATE, self.ENTRIES, full=True)  # Python has not heard of the click yet
+        self.assertNotIn(WORDS, self.held())
+        self.page.wait_for_function("() => window.calls.length === 3")
+        self.page.wait_for_timeout(700)
+        self.assertEqual(self.calls("show_conversation"), [[False, 1]] * 3)  # And not again once it worked
+        self.send({"meter": 0.5}, full=True, chat=1, shown=False)
+        self.assertNotIn(WORDS, self.held())
+        expect(self.page.locator("#toggle-chat")).to_have_text("Show conversation")
+
+    def test_unsent_words_come_with_the_reason(self):
+        reason = "Your words may or may not have reached Lead. Look at its pane before sending them again."
+        self.open({**self.PRIVATE, "unsent_reason": reason, "status": "Reading the agent's reply…"})
+        label = self.page.locator("#unsent-label")
+        expect(label).to_have_text(reason)
+        self.send({"unsent_reason": ""})
+        expect(label).to_have_text("Not sent. You can copy your words:")
+        self.send({"unsent_reason": reason})
+        self.page.evaluate("window.results.show_conversation = {chat: 1, shown: false}")
+        self.page.locator("#toggle-chat").click()
+        expect(label).to_have_text("A message was not sent. Show the conversation to copy it.")
 
     def test_text_comes_back_when_shown(self):
         self.open(self.PRIVATE, self.ENTRIES)
@@ -191,7 +255,69 @@ class ConversationTests(PageTest):
         expect(self.page.locator(".entry")).to_have_count(0)
 
 
+class StartingTests(PageTest):
+    def tell(self, **answer):
+        self.page.evaluate("answer => window.send(answer)", {"starting": True, "gone": False, "closed": False, **answer})
+
+    def enabled(self):
+        return self.page.evaluate("[...document.querySelectorAll('button, select, input')]"
+                                  ".filter((element) => !element.disabled && element.offsetParent).map((element) => element.id)")
+
+    def test_nothing_is_filled_in_until_the_engine_is_there(self):
+        self.page.locator("summary").click()
+        self.assertEqual(self.enabled(), [])
+        self.tell()
+        expect(self.page.locator("#status")).to_contain_text("Still starting.")
+        expect(self.page.locator("#state-word")).to_have_text("Opening")
+        expect(self.page.locator("#chat")).to_be_hidden()
+        self.assertEqual(self.enabled(), [])
+        self.assertIsNone(self.page.evaluate("window.since"))
+        self.open({"setup": True})
+        expect(self.page.locator("#settings-title")).to_have_text("Set up Workspace Voice")
+        expect(self.page.locator("#open-memory")).to_be_enabled()
+
+    def test_an_engine_that_could_not_start_is_said(self):
+        self.page.locator("summary").click()
+        self.tell(gone=True)
+        expect(self.page.locator("#gone")).to_have_text(
+            "The app could not start. Close the window and open it again.")
+        expect(self.page.locator("#state-word")).to_have_text("Problem")
+        expect(self.page.locator("#chat")).to_be_hidden()
+        self.assertEqual(self.enabled(), [])
+
+    def test_an_engine_that_ended_does_not_leave_a_call_on_the_screen(self):
+        self.open({"status": "Listening", "phase": "listening", "stop_enabled": True, "meter": 0.5})
+        self.page.locator("#voice").focus()
+        self.page.evaluate("answer => window.send(answer)", {
+            "number": 9, "full": True, "chat": 0, "shown": True, "state": STATE, "entries": [], "first": 1,
+            "gone": True, "closed": False})
+        expect(self.page.locator("#gone")).to_have_text(
+            "The app stopped working. Close the window and open it again.")
+        expect(self.page.locator("#state-word")).to_have_text("Problem")
+        expect(self.page.locator("#status")).to_have_text("")
+        self.page.locator("#call").click(position={"x": 5, "y": 5})  # Takes the focus from the list
+        self.assertEqual(self.enabled(), [])
+
+
 class ControlTests(PageTest):
+    def test_a_status_that_repeats_the_state_is_said_once(self):
+        self.open()
+        status, word = self.page.locator("#status"), self.page.locator("#state-word")
+        look = "element => getComputedStyle(element).opacity"
+        places = []
+        for state, repeats in (({"status": "Listening", "phase": "listening"}, True),
+                               ({"status": "Connected"}, False),
+                               ({"status": "Connecting…", "phase": "connecting"}, True),
+                               ({"status": "Turning on the microphone…"}, False)):
+            self.send(state)
+            with self.subTest(state=state):
+                expect(status).to_have_text(state["status"])  # Still there for a screen reader, which reads this one
+                self.assertEqual(status.evaluate(look), "0" if repeats else "1")
+                self.assertEqual(word.get_attribute("aria-hidden"), str(repeats).lower())
+                expect(word).to_be_visible()
+                places.append((status.bounding_box()["height"], self.page.locator("#main").bounding_box()["y"]))
+        self.assertEqual(len(set(places)), 1, places)
+
     def test_the_main_button_says_what_it_meant(self):
         self.open()
         main = self.page.locator("#main")
@@ -343,6 +469,54 @@ class SettingsTests(PageTest):
         self.open()
         self.send({"settings_wanted": 1, "settings_status": "Enter both API keys and click Save settings."})
         expect(self.page.locator("#settings")).to_be_visible()
+
+    def test_an_unsaved_choice_survives_new_lists(self):
+        self.open()
+        self.page.locator("#open-settings").click()
+        self.page.evaluate("window.results.save = 1")
+        voice = self.page.locator("#settings-voice")
+        voice.select_option("two")
+        self.page.locator("#input").select_option("USB mic")
+        self.page.locator("#output").select_option("USB speakers")
+        self.page.locator("#save").focus()
+        shown = "select => select.selectedOptions[0].text"
+        ann, bob, cam = ({"id": "one", "label": "Ann"}, {"id": "two", "label": "Bob"}, {"id": "three", "label": "Cam"})
+        for options, label in (([cam, ann, bob], "Bob"),
+                               ([cam, ann], "Bob (not in your voice list)"),
+                               ([ann], "Bob (not in your voice list)"),  # Not said twice
+                               ([ann, {"id": "two", "label": "Bobby"}], "Bobby")):
+            self.send({"voice_options": options, "input_options": ["Windows default", "New mic"],
+                       "output_options": ["New speakers", "Windows default", "USB speakers"]})
+            self.assertEqual((voice.input_value(), voice.evaluate(shown)), ("two", label))
+            self.assertEqual(self.page.locator("#input").evaluate(shown), "USB mic (unavailable)")
+            self.assertEqual(self.page.locator("#output").evaluate(shown), "USB speakers")
+            self.page.locator("#save").click()
+            self.assertEqual(self.calls("save")[-1], [{"openai": None, "eleven": None, "voice": "two",
+                                                       "input": "USB mic", "output": "USB speakers"}])
+            self.send({"saved": {"number": 1, "ok": False}})
+        self.page.locator("#back").click()
+        self.page.locator("#confirm-discard").click()
+        self.page.locator("#open-settings").click()
+        self.assertEqual(voice.input_value(), "one")
+        self.assertEqual(self.page.locator("#input").input_value(), "Windows default")
+
+    def test_a_sample_without_sound_is_reported(self):
+        self.open()
+        self.page.locator("#open-settings").click()
+        self.page.evaluate('''() => {
+            window.decoded = { length: 0, numberOfChannels: 1, getChannelData: () => new Float32Array(0) };
+            OfflineAudioContext.prototype.decodeAudioData = async () => window.decoded;
+        }''')
+        self.send({"preview": {"number": 1, "stage": "sample"}})  # Python has nothing to decode
+        self.page.wait_for_function("() => window.calls.filter((call) => call[0] === 'preview_failed').length === 1")
+        self.page.evaluate("window.results.preview_sample = 'AAAA'")
+        self.send({"preview": {"number": 2, "stage": "sample"}})
+        self.page.wait_for_function("() => window.calls.filter((call) => call[0] === 'preview_failed').length === 2")
+        self.page.evaluate("window.decoded.length = 10; window.decoded.numberOfChannels = 0")
+        self.send({"preview": {"number": 3, "stage": "sample"}})
+        self.page.wait_for_function("() => window.calls.filter((call) => call[0] === 'preview_failed').length === 3")
+        self.assertEqual(self.calls("preview_failed"), [[1], [2], [3]])
+        self.assertEqual(self.calls("preview_play"), [])
 
     def test_preview_decodes_to_mono_24_khz_and_stops(self):
         sound = io.BytesIO()

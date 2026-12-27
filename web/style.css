@@ -159,6 +159,7 @@ div.banner { white-space: normal; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
 #status { min-height: 1.5em; color: var(--text-muted); overflow-wrap: anywhere; max-width: 60ch; }
+#status.repeats { opacity: 0; user-select: none; }
 #main { width: min(100%, 320px); min-height: 46px; font-size: 16px; }
 .meter { width: min(100%, 320px); height: 6px; border-radius: 3px; background: var(--bg-elevated); overflow: hidden; }
 #meter-level { height: 100%; width: 100%; background: var(--accent-primary); transform: scaleX(0); transform-origin: left; transition: transform 100ms linear; }

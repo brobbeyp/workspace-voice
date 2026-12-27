@@ -172,9 +172,10 @@ class Api:
             self._host.queue(choose)
 
     @bridge
-    def show_conversation(self, shown):
-        if type(shown) is bool:
-            return self._host.show_conversation(shown)
+    def show_conversation(self, shown, click):
+        """The page numbers its clicks from 1, as two calls can arrive in either order."""
+        if type(shown) is bool and is_number(click) and click > 0:
+            return self._host.show_conversation(shown, click)
 
     @bridge
     def save(self, fields):
@@ -261,8 +262,9 @@ class Host:
         self.version = 0
         self.floor = 0  # An older number than this gets the full state
         self.shown = load_choice(self.choice)
-        self.chat = 0  # Counts changes of that choice, so the page can drop an answer from before one
+        self.chat = 0  # The page's newest click on that choice, so it can drop an answer from before one
         self.choosing = threading.Lock()
+        self.ready = False  # The engine has started, and all of its state is here
         self.gone = False  # The engine thread ended without being asked to
         self.closed = False
         self.busy = threading.Lock()
@@ -271,11 +273,11 @@ class Host:
         self.closing = threading.Event()
         self.timed_out = False
         self.window_gone = False  # The GUI loop has ended, or never started
+        self.destroying = False
         self.saves = 0
         self.settings_wanted = 0
         self.microphones = (0, None, {})  # Request number, call token and label to device
         self.mp3 = (0, b"")
-        self.started_at = float("-inf")
         self.destroy = lambda: None
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.set("chat_note", "")
@@ -284,6 +286,7 @@ class Host:
         """Start the engine thread. destroy closes the window once the engine is done."""
         self.destroy = destroy
         self.thread.start()
+        threading.Thread(target=self.watch_start, daemon=True).start()
 
     def stop(self):
         """End the engine thread once the window is gone, turning the microphone off. False if it is still running."""
@@ -295,10 +298,27 @@ class Host:
 
     def on_closing(self):
         """The window's X. Returns False to hold the window while the engine stops."""
-        if self.closed or not self.thread.is_alive():
-            return True
-        self.closing.set()
+        with self.view:
+            if self.closed or self.gone or not self.thread.is_alive():
+                return True
+            self.closing.set()
+            self.view.notify_all()
         return False
+
+    def watch_start(self):
+        """Until the page and the engine are both there, close the window if its page doesn't load in time,
+        or if asked to: an engine that is still starting has nothing to stop yet."""
+        start_by = time.monotonic() + START_LIMIT
+        while not (self.loaded.is_set() and (self.ready or self.gone)):
+            if not self.loaded.is_set() and time.monotonic() >= start_by and not self.closing.is_set():
+                LOG.warning("The page did not load")
+                self.timed_out = True
+                self.closing.set()
+            if self.closing.is_set():
+                if not self.window_gone and (self.gone or not self.ready):
+                    self.close_window()
+                return
+            time.sleep(POLL)
 
     # What the page sees
 
@@ -318,9 +338,15 @@ class Host:
         self.view.notify_all()
 
     def changes(self, since):
-        """What changed after the change with this number, waiting a moment for something to."""
+        """What changed after the change with this number, waiting a moment for something to.
+
+        Before the engine is ready there is no state to tell, only that it is starting or has ended."""
         self.loaded.set()
         with self.view:
+            if not self.ready:
+                self.view.wait_for(lambda: self.ready or self.gone or self.closing.is_set(), WAIT)
+            if not self.ready:
+                return {"starting": True, "gone": self.gone, "closed": self.closing.is_set()}
             if is_number(since) and self.floor <= since == self.version and not (self.closed or self.gone):
                 self.view.wait(WAIT)
             full = not (is_number(since) and self.floor <= since <= self.version)
@@ -338,21 +364,21 @@ class Host:
             return {"number": self.version, "full": full, "chat": self.chat, "shown": self.shown, "state": state,
                     "entries": entries, "first": self.first, "gone": self.gone, "closed": self.closed}
 
-    def show_conversation(self, shown):
-        with self.choosing:  # So the file ends up with the last choice
-            with self.view:
-                self.shown = shown
-                self.chat += 1
-                chat = self.chat
+    def show_conversation(self, shown, click):
+        with self.view:  # At once, even while an earlier choice is still being saved
+            if click > self.chat:
+                self.chat, self.shown = click, shown
                 self.start_over()
+        with self.choosing:  # Each call saves the newest choice, so the file ends up with it
             try:
-                save_choice(self.choice, shown)
-            except OSError as error:
+                save_choice(self.choice, self.shown)
+            except Exception as error:
                 LOG.warning("The conversation choice could not be saved: %s", type(error).__name__)
                 self.set("chat_note", NOT_REMEMBERED)
             else:
                 self.set("chat_note", "")
-        return {"chat": chat, "shown": shown}
+        with self.view:
+            return {"chat": self.chat, "shown": self.shown}
 
     def entry_changed(self, engine, entry):
         first = engine.conversation[0]["number"] if engine.conversation else engine.entry_number + 1
@@ -474,10 +500,12 @@ class Host:
 
         engine.changed = changed
         engine.conversation_changed = lambda entry: self.entry_changed(engine, entry)
-        for name, value in engine.state.items():
-            changed(name, value)
-        self.set("setup", not (engine.key("openai") and engine.key("eleven")))
-        self.set("preview_enabled", engine.can_preview())
+        with self.view:  # So no answer holds half of it
+            for name, value in engine.state.items():
+                changed(name, value)
+            self.set("setup", not (engine.key("openai") and engine.key("eleven")))
+            self.set("preview_enabled", engine.can_preview())
+            self.ready = True
 
     def run(self):
         engine = None
@@ -503,13 +531,12 @@ class Host:
                 self.closed = done
                 self.gone = not done
                 self.start_over()
-        if done and not self.window_gone:
+        if (done or self.closing.is_set()) and not self.window_gone:
             self.close_window()
 
     def serve(self, engine):
         """Run actions in order and look after the engine, until it has closed."""
         next_poll = next_watch = 0.0
-        start_by = time.monotonic() + START_LIMIT
         close_by = None
         while True:
             try:
@@ -534,14 +561,14 @@ class Host:
             if self.loaded.is_set() and now >= next_watch:
                 next_watch = now + AGENT_POLL / 1000
                 self.attempt("Window action", engine.watch_agent)
-            elif not self.loaded.is_set() and now >= start_by and not self.closing.is_set():
-                LOG.warning("The page did not load")
-                self.timed_out = True
-                self.closing.set()
             self.attempt("Window action", self.set, "preview_enabled", engine.can_preview())
 
     def close_window(self):
         """Close the window once the calls being answered are, as an answer to a closed window never returns."""
+        with self.view:
+            if self.destroying:
+                return
+            self.destroying = True
         deadline = time.monotonic() + 2
         while self.calls and time.monotonic() < deadline:
             time.sleep(0.02)

@@ -356,7 +356,8 @@ class Engine:
 
     def choose_voice(self, candidate):
         """Use and save the voice with this ID, picked from the list, and nothing else."""
-        if candidate == self.current_voice():
+        candidate = candidate.strip() if isinstance(candidate, str) else ""
+        if not candidate or candidate == self.current_voice():
             self.show_voice()  # The row may have been labelled before the names loaded
             return
         try:

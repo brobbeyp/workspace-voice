@@ -293,6 +293,21 @@ class VoiceListTests(EngineTest):
         app.choose_voice(snapshot["voice_options"][1]["id"])
         self.assertEqual((self.on_disk()["voice"], app.snapshot()["voice_choice"]), ("two", "Bob"))
 
+    def test_a_blank_voice_is_ignored_and_a_voice_is_trimmed(self):
+        app = self.engine()
+        app.voices = {"one": "Ann", "two": "Bob"}
+        before = self.path.read_bytes()
+        changes = []
+        app.changed = lambda name, value: changes.append(name)
+        for value in (None, 7, b"two", ["two"], "", "  \t\n"):
+            with self.subTest(value=value):
+                changes.clear()
+                app.choose_voice(value)
+                self.assertEqual((app.current_voice(), self.path.read_bytes()), ("one", before))
+                self.assertIn("voice_options", changes)
+        app.choose_voice(" two\n")
+        self.assertEqual((app.current_voice(), self.on_disk()["voice"]), ("two", "two"))
+
     def test_a_new_key_loads_even_while_a_list_is_on_its_way(self):
         app = self.engine()
         with patch("engine.threading.Thread") as thread:

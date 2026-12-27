@@ -18,7 +18,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import settings
-from app import App, label_voices
+from app import App
+from engine import Engine, label_voices
 from memory import MEMORY_TOOLS, MemoryStore
 from voice import (INSTRUCTIONS, RATE, SPEECH_MODEL, ConversationDisconnected, SpeechStreamError,
                    VoiceListError, VoiceSession, conversation_model, device_label, list_voices, resolve_device)
@@ -440,8 +441,8 @@ class ReconnectTests(unittest.TestCase):
             async def run(self):
                 raise ConversationDisconnected()
 
-        with patch("app.VoiceSession", Session):
-            App.run(app, {})
+        with patch("engine.VoiceSession", Session):
+            Engine.run(app, {})
 
         self.assertEqual(attempts, [
             {}, {"completed_reply": "Keep this reply.", "reconnected": True},
@@ -543,10 +544,10 @@ class CallTabTests(unittest.TestCase):
             return self.lister(key)
 
         for change in (
-            patch("app.load_settings", lambda: settings.load_settings(self.path)),
-            patch("app.save_settings", lambda values: settings.save_settings(values, self.path)),
-            patch("app.list_voices", lister),
-            patch("app.MemoryStore", lambda: MemoryStore(Path(folder.name) / "memories.md")),
+            patch("engine.load_settings", lambda: settings.load_settings(self.path)),
+            patch("engine.save_settings", lambda values: settings.save_settings(values, self.path)),
+            patch("engine.list_voices", lister),
+            patch("engine.MemoryStore", lambda: MemoryStore(Path(folder.name) / "memories.md")),
             patch.dict(os.environ),
         ):
             change.start()
@@ -567,9 +568,9 @@ class CallTabTests(unittest.TestCase):
 
     def deliver(self, app):
         """Wait for the background list and hand it to the window."""
-        event = app.events.get(timeout=2)
+        event = app.engine.events.get(timeout=2)
         self.assertEqual(event[0], "voices")
-        app.events.put(event)
+        app.engine.events.put(event)
         app.poll()
 
     def pick(self, app, label):
@@ -601,7 +602,7 @@ class CallTabTests(unittest.TestCase):
         app.input.set("Windows default")
         self.pick(app, "Bob")
         self.assertEqual(self.on_disk(), {**self.SAVED, "voice": "two"})
-        self.assertEqual(app.current_voice(), "two")
+        self.assertEqual(app.engine.current_voice(), "two")
         self.assertEqual(app.voice.get(), "two")
         self.assertEqual(self.keys, ["env-eleven"])
         self.assertEqual(self.open_app().voice_choice.get(), "Bob")
@@ -614,9 +615,9 @@ class CallTabTests(unittest.TestCase):
 
     def test_failed_save_keeps_the_previous_voice(self):
         app = self.open_app()
-        with patch("app.save_settings", side_effect=OSError):
+        with patch("engine.save_settings", side_effect=OSError):
             self.pick(app, "Bob")
-        self.assertEqual((app.current_voice(), app.voice_choice.get(), app.voice.get()), ("one", "Ann", "one"))
+        self.assertEqual((app.engine.current_voice(), app.voice_choice.get(), app.voice.get()), ("one", "Ann", "one"))
         self.assertIn("Could not save", app.voice_note.get())
 
     def test_unreadable_settings_are_not_overwritten(self):
@@ -624,13 +625,13 @@ class CallTabTests(unittest.TestCase):
         self.path.write_bytes(b"damaged")
         self.pick(app, "Bob")
         self.assertEqual(self.path.read_bytes(), b"damaged")
-        self.assertEqual(app.current_voice(), "one")
+        self.assertEqual(app.engine.current_voice(), "one")
 
     def test_saved_voice_missing_from_list_stays_in_use(self):
         self.lister = lambda key: [("two", "Bob")]
         app = self.open_app()
         self.assertEqual(app.voice_choice.get(), "one (not in your voice list)")
-        self.assertEqual(app.current_voice(), "one")
+        self.assertEqual(app.engine.current_voice(), "one")
         self.assertEqual(self.on_disk(), self.SAVED)
 
     def test_list_failure_and_empty_list_keep_the_voice(self):
@@ -642,14 +643,14 @@ class CallTabTests(unittest.TestCase):
                 self.lister = lister
                 app = self.open_app()
                 self.assertIn(expected, app.voice_note.get())
-                self.assertEqual((app.current_voice(), app.voice_choice.get()), ("one", "one"))
+                self.assertEqual((app.engine.current_voice(), app.voice_choice.get()), ("one", "one"))
                 self.assertEqual(str(app.refresh_button["state"]), "normal")
                 self.assertEqual(self.on_disk(), self.SAVED)
 
     def test_outdated_list_is_ignored(self):
         app = self.open_app()
-        app.voices_loaded(app.voice_request - 1, [("old", "Old")], None)
-        self.assertEqual(app.voices, {"one": "Ann", "two": "Bob"})
+        app.engine.voices_loaded(app.engine.voice_request - 1, [("old", "Old")], None)
+        self.assertEqual(app.engine.voices, {"one": "Ann", "two": "Bob"})
 
     def test_settings_field_updates_dropdown_and_only_a_new_key_reloads(self):
         app = self.open_app()
@@ -664,17 +665,17 @@ class CallTabTests(unittest.TestCase):
 
     def test_call_shows_live_devices_until_it_ends(self):
         app = self.open_app()
-        with patch("app.threading.Thread"):
-            app.start()
+        with patch("engine.threading.Thread"):
+            app.engine.start()
         app.input.set("Windows default")
         app.apply_settings()
         self.assertEqual(app.mic_name.get(), "USB mic")
-        app.events.put(("device", ("input", "Other mic")))
-        app.events.put(("spoken_voice", "two"))
+        app.engine.events.put(("device", ("input", "Other mic")))
+        app.engine.events.put(("spoken_voice", "two"))
         app.poll()
         self.assertEqual(app.mic_name.get(), "Other mic")
         self.assertEqual(app.spoken_voice.get(), "Last audio voice: Bob")
-        app.events.put(("ended", None))
+        app.engine.events.put(("ended", None))
         app.poll()
         self.assertEqual(app.mic_name.get(), "Windows default")
 
@@ -711,7 +712,7 @@ class CallTabTests(unittest.TestCase):
         app = self.open_app(wait=refresh)
         if refresh:
             self.lister = held_back
-            app.load_voices()
+            app.engine.load_voices()
         root = app.root
         root.geometry("+6000+6000")
         root.deiconify()
@@ -724,7 +725,7 @@ class CallTabTests(unittest.TestCase):
         self.assertEqual(shown, "Bob" if refresh else "one")
         arrive.set()
         self.deliver(app)
-        self.assertEqual(len(app.voices), 4 if refresh else 3)
+        self.assertEqual(len(app.engine.voices), 4 if refresh else 3)
         self.assertEqual(root.tk.eval(f"{rows} get 0"), shown)
         selections = []
         app.voice_picker.bind("<<ComboboxSelected>>", selections.append, add="+")
@@ -741,7 +742,7 @@ class CallTabTests(unittest.TestCase):
         root.update()
         self.assertEqual(len(selections), 1)
         expected = "two" if refresh else "one"
-        self.assertEqual((app.current_voice(), self.on_disk()["voice"]), (expected, expected))
+        self.assertEqual((app.engine.current_voice(), self.on_disk()["voice"]), (expected, expected))
         self.assertEqual(app.voice_choice.get(), "Bob" if refresh else "Sam")
         # Opening it again offers the up-to-date list
         root.tk.eval(f"ttk::combobox::Post {app.voice_picker}")
@@ -750,15 +751,15 @@ class CallTabTests(unittest.TestCase):
 
     def test_memory_notice_and_open_memory(self):
         app = self.open_app()
-        app.events.put(("memory", "Remembered: Sam plays the cello."))
+        app.engine.events.put(("memory", "Remembered: Sam plays the cello."))
         app.poll()
         self.assertEqual(app.memory_note.get(), "Remembered: Sam plays the cello.")
         with patch("app.subprocess.Popen") as opened:
             app.open_memory()
-            app.memory.path.write_text("- edited by hand\n", encoding="utf-8")
+            app.engine.memory.path.write_text("- edited by hand\n", encoding="utf-8")
             app.open_memory()
-        opened.assert_called_with(["notepad.exe", str(app.memory.path)])
-        self.assertEqual(app.memory.path.read_text(encoding="utf-8"), "- edited by hand\n")
+        opened.assert_called_with(["notepad.exe", str(app.engine.memory.path)])
+        self.assertEqual(app.engine.memory.path.read_text(encoding="utf-8"), "- edited by hand\n")
 
     def test_unavailable_device_is_marked_until_it_returns(self):
         devices = []

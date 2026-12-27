@@ -27,14 +27,20 @@ This module provides desktop audio and streaming protocol for Workspace Voice. I
 
 ## Configuration
 
-The module reads configuration from environment variables first, then falls back to encrypted settings:
+The app needs an OpenAI key and an ElevenLabs key. Enter them under Settings, or set them as Windows environment variables:
 
-### Environment Variables (Recommended)
-Set these environment variables in your system:
 ```batch
-set OPENAI_API_KEY=your_openai_api_key_here
-set ELEVEN_LABS_API_KEY=your_elevenlabs_api_key_here
+setx OPENAI_API_KEY your_openai_api_key_here
+setx ELEVEN_LABS_API_KEY your_elevenlabs_api_key_here
 ```
+
+Then open the app again. Which key is used, for each one:
+
+- After you click **Save settings**, a key saved in Settings is used. If none is saved, the Windows one is used.
+- Before the first **Save settings** in this version, the Windows key still wins over a saved one, so an old saved key can't suddenly take over.
+- Leave a field empty, or as the Windows key, to keep using the Windows one. It is never copied into the settings file.
+
+The line under each field says which is in use. **Test keys** checks the keys typed in the fields without saving them. It lists the OpenAI models, which is free, and lists your ElevenLabs voices. An ElevenLabs key without the Voices (Read) permission fails this test even if it can speak.
 
 The voice is not read from the environment. Choose it from the Voice list on the Call tab: it is saved right away and applies from the next reply, even during a call. The list needs an ElevenLabs key with the Voices (Read) permission. Click Refresh after changing the voices in your account.
 
@@ -90,8 +96,8 @@ Each agent runs `Agents/Scripts/speak.ps1` from a hook when it finishes a reply.
 
 The hook passes replies to the app through `%LOCALAPPDATA%\WorkspaceVoice\agent-voice`, where each is deleted as soon as it is read. The buttons in Herdr use the same folder.
 
-### Alternative: Encrypted Settings File
-If environment variables are not set, the system will fall back to encrypted settings stored in:
+### Encrypted Settings File
+Settings, including saved keys, are stored encrypted for your Windows account in:
 `%LOCALAPPDATA%\WorkspaceVoice\settings.dat`
 
 ## Usage
@@ -115,30 +121,15 @@ If environment variables are not set, the system will fall back to encrypted set
    pip install sounddevice websockets
    ```
 
-2. Set your API keys as environment variables (recommended):
-   ```batch
-   set OPENAI_API_KEY=your_openai_key_here
-   set ELEVEN_LABS_API_KEY=your_elevenlabs_key_here
-   ```
-
-3. For permanent setup, add to Windows Environment Variables or your shell profile.
+2. Open the app and enter your API keys under Settings, or set them as Windows environment variables (see Configuration).
 
 ## Troubleshooting
 
-If you see "Please configure your API keys" error:
+If the app says to enter your API keys, or a service refuses one:
 
-1. **Check that environment variables are set**:
-   ```batch
-   echo %OPENAI_API_KEY%
-   echo %ELEVEN_LABS_API_KEY%
-   ```
-
-2. **Set missing environment variables**:
-   ```batch
-   set ELEVEN_LABS_API_KEY=your_elevenlabs_key_here
-   ```
-
-3. **For permanent setup**, add to your system's environment variables or shell profile.
+1. Open Settings. The line under each key field says whether the key saved there or the Windows one is in use.
+2. Click **Test keys** to check them.
+3. A change to a Windows environment variable applies when the app is opened again.
 
 ## Files Included
 
@@ -146,7 +137,9 @@ If you see "Please configure your API keys" error:
 - `memory.py`: What the assistant remembers between calls
 - `agent_voice.py`: Which Herdr agent is read aloud, and its replies
 - `talk.py`: Records a message for the Herdr agent, turns it into text and sends it
-- `app.py`: GUI application that handles settings and user interface
+- `engine.py`: Everything the app does apart from drawing the window: settings, keys, calls and the agent
+- `app.py`: The window, which shows what the engine holds and passes clicks on
+- `settings.py`: The encrypted settings file
 - `launcher.py`: Simple launcher script
 - `launch.bat`: Windows batch file for easy launching
 - `README.md`: This documentation file

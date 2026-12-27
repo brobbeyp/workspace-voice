@@ -49,6 +49,8 @@ def load_settings(path=SETTINGS):
     for name in ("openai_key", "eleven_key", "voice"):
         if name in settings and not isinstance(settings[name], str):
             raise ValueError("Invalid workspace voice settings.")
+    if "keys_confirmed" in settings and not isinstance(settings["keys_confirmed"], bool):
+        raise ValueError("Invalid workspace voice settings.")
     for name in ("input", "output"):
         value = settings.get(name)
         if value is not None and (

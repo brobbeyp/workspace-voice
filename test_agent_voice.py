@@ -22,6 +22,7 @@ from uuid import uuid4
 import agent_voice
 import app as app_module
 from app import App
+import engine as engine_module
 from memory import MemoryStore
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
@@ -423,7 +424,7 @@ class WindowTests(AgentVoiceTest):
             if test.stuck:  # Nothing else in the reading's thread runs, so it can't be cut
                 test.release.wait(10)
             while not test.release.is_set():
-                await app_module.asyncio.sleep(0.01)
+                await engine_module.asyncio.sleep(0.01)
             session.emit("status", "Ready")
 
         def output(**options):
@@ -447,10 +448,10 @@ class WindowTests(AgentVoiceTest):
             return stream
 
         for change in (
-            patch("app.load_settings", lambda: {"openai_key": "o", "eleven_key": "e", "voice": "one"}),
-            patch("app.save_settings"), patch("app.list_voices", lambda key: [("one", "Ann")]),
-            patch("app.MemoryStore", lambda: MemoryStore(self.local / "memories.md")),
-            patch("app.VoiceSession.speak", speak), patch("app.SPEAKER_TAIL", 0),
+            patch("engine.load_settings", lambda: {"openai_key": "o", "eleven_key": "e", "voice": "one"}),
+            patch("engine.save_settings"), patch("engine.list_voices", lambda key: [("one", "Ann")]),
+            patch("engine.MemoryStore", lambda: MemoryStore(self.local / "memories.md")),
+            patch("engine.VoiceSession.speak", speak), patch("engine.SPEAKER_TAIL", 0),
             patch("sounddevice.RawOutputStream", output), patch("sounddevice.query_devices", lambda *a: {"name": "Fake"}),
             patch("sounddevice.RawInputStream", side_effect=AssertionError("microphone opened")),
             patch("websockets.asyncio.client.connect", side_effect=AssertionError("network used")),
@@ -473,9 +474,9 @@ class WindowTests(AgentVoiceTest):
 
     def close(self):
         self.release.set()
-        if self.app.reading:
-            self.app.reading.cut()
-            self.app.reading.thread.join(3)
+        if self.app.engine.reading:
+            self.app.engine.reading.cut()
+            self.app.engine.reading.thread.join(3)
         try:
             self.root.destroy()
         except tk.TclError:
@@ -510,41 +511,41 @@ class WindowTests(AgentVoiceTest):
         self.reply("**Hello** there")
         self.wait(lambda: self.spoken)
         self.assertEqual(self.spoken, [("Hello there. ", "one")])
-        self.assertIs(self.app.reading.session.config["private"], True)
+        self.assertIs(self.app.engine.reading.session.config["private"], True)
         self.assertEqual(self.shown(), "**Hello** there")
         self.assertEqual(self.buttons(), ["normal", "normal", "disabled"])
         self.assertEqual(self.replies(), [])
         self.release.set()
-        self.wait(lambda: self.app.reading is None)
+        self.wait(lambda: self.app.engine.reading is None)
         self.assertEqual(self.app.status.get(), "Ready")
         self.assertTrue(all(stream.closed for stream in self.streams))
         self.assertEqual(self.buttons(), ["normal", "disabled", "normal"])
-        self.app.replay()
-        self.wait(lambda: len(self.spoken) == 2 and self.app.reading is None)
+        self.app.engine.replay()
+        self.wait(lambda: len(self.spoken) == 2 and self.app.engine.reading is None)
         self.assertEqual(self.spoken[1], self.spoken[0])
 
     def test_only_the_newest_waiting_reply_follows_the_current_one(self):
         self.read("One.")
         for text in ("Two.", "Three."):
             self.reply(text)
-            self.wait(lambda: self.app.waiting == text)
+            self.wait(lambda: self.app.engine.waiting == text)
         self.assertEqual(len(self.spoken), 1)
         self.assertEqual(self.shown(), "One.")
         self.release.set()
-        self.wait(lambda: len(self.spoken) == 2 and self.app.reading is None)
+        self.wait(lambda: len(self.spoken) == 2 and self.app.engine.reading is None)
         self.assertEqual(self.spoken[1][0], "Three. ")
 
     def test_interrupt_stops_the_reading(self):
         self.read("One.")
-        reading = self.app.reading
+        reading = self.app.engine.reading
         playback = reading.session.playback
         playback.buffer.extend(b"\1" * 96000)
-        self.app.interrupt()
+        self.app.engine.interrupt()
         self.assertTrue(reading.stop.is_set())
         self.assertFalse(playback.pending(playback.generation))  # Silent at once, not when the thread ends
         reading.put(("status", "Speaking"))
         self.assertEqual(self.app.status.get(), "Ready")
-        self.wait(lambda: self.app.reading is None)
+        self.wait(lambda: self.app.engine.reading is None)
         self.assertEqual(self.app.status.get(), "Ready")
         self.assertEqual(self.buttons(), ["normal", "disabled", "normal"])
         self.assertEqual(len(self.spoken), 1)
@@ -552,15 +553,15 @@ class WindowTests(AgentVoiceTest):
     def test_switching_and_turning_off_stop_the_reading_and_drop_waiting_replies(self):
         self.read("One.")
         self.reply("Two.")
-        self.wait(lambda: self.app.waiting)
+        self.wait(lambda: self.app.engine.waiting)
         agent_voice.turn_on("t5", "Other")
         self.reply("Late from the first agent.")
-        self.wait(lambda: self.app.agent_name.get() == "Other (t5)" and self.app.reading is None)
+        self.wait(lambda: self.app.agent_name.get() == "Other (t5)" and self.app.engine.reading is None)
         self.reply("From five.", terminal="t5")
         self.wait(lambda: len(self.spoken) == 2)
         self.assertEqual(self.spoken[1][0], "From five. ")
         agent_voice.turn_off()
-        self.wait(lambda: self.app.agent_name.get() == "Off" and self.app.reading is None)
+        self.wait(lambda: self.app.agent_name.get() == "Off" and self.app.engine.reading is None)
         self.reply("While off.", terminal="t5")
         self.wait(lambda: not self.replies())
         self.settle(0.1)
@@ -568,52 +569,52 @@ class WindowTests(AgentVoiceTest):
 
     def test_replies_are_held_during_a_call_and_start_cuts_a_reading(self):
         self.read("One.")
-        reading = self.app.reading
+        reading = self.app.engine.reading
         calls = []
 
         def run(config):
             calls.append((reading.stop.is_set(), reading.thread.is_alive()))
-            self.app.stop.wait(5)
-            self.app.events.put(("ended", None))
+            self.app.engine.stop.wait(5)
+            self.app.engine.events.put(("ended", None))
 
-        self.app.run = run
-        self.app.start()
+        self.app.engine.run = run
+        self.app.engine.start()
         self.wait(lambda: calls)
         self.assertEqual(calls, [(True, False)])
         for text in ("Two.", "Three."):
             self.reply(text)
-            self.wait(lambda: self.app.waiting == text)
+            self.wait(lambda: self.app.engine.waiting == text)
         self.settle(0.2)
         self.assertEqual(len(self.spoken), 1)
         self.assertEqual(self.buttons(), ["disabled", "normal", "disabled"])
-        self.app.stop_call()
+        self.app.engine.stop_call()
         self.wait(lambda: len(self.spoken) == 2)
         self.assertEqual(self.spoken[1][0], "Three. ")
-        self.app.start()
+        self.app.engine.start()
         self.wait(lambda: len(calls) == 2)
-        self.app.stop_call()
-        self.wait(lambda: self.app.worker is None and self.app.reading is None)
+        self.app.engine.stop_call()
+        self.wait(lambda: self.app.engine.worker is None and self.app.engine.reading is None)
         self.assertEqual(self.buttons(), ["normal", "disabled", "normal"])
 
     def test_problems_leave_the_text_and_a_working_app(self):
-        self.app.saved["eleven_key"] = ""
+        self.app.engine.saved["eleven_key"] = ""
         self.reply("No key.")
         self.wait(lambda: self.shown() == "No key.")
         self.assertIn("Add an ElevenLabs key", self.app.status.get())
-        self.app.saved["eleven_key"] = "e"
+        self.app.engine.saved["eleven_key"] = "e"
         self.reply("```\ncode\n```")
         self.wait(lambda: "code" in self.shown())
         self.assertIn("nothing to read", self.app.status.get())
         self.speakers = False
         self.reply("No speakers.")
-        self.wait(lambda: self.shown() == "No speakers." and self.app.reading is None)
+        self.wait(lambda: self.shown() == "No speakers." and self.app.engine.reading is None)
         self.assertIn("speakers are unavailable", self.app.status.get())
         self.assertEqual(self.spoken, [])
         self.speakers = True
         self.failure = RuntimeError("Private words")
         with self.assertLogs("workspace_voice") as log:
             self.reply("Private words.")
-            self.wait(lambda: self.shown() == "Private words." and self.app.reading is None)
+            self.wait(lambda: self.shown() == "Private words." and self.app.engine.reading is None)
         self.assertNotIn("Private", " ".join(log.output))
         self.assertIn("could not be read aloud", self.app.status.get())
         self.failure = None
@@ -621,8 +622,8 @@ class WindowTests(AgentVoiceTest):
         self.read("Works again.")
 
     def test_agent_that_ended_is_turned_off_and_no_answer_is_not(self):
-        with patch("app.AGENT_CHECK", 0):
-            self.app.next_check = 0
+        with patch("engine.AGENT_CHECK", 0):
+            self.app.engine.next_check = 0
             self.settle()
             self.assertEqual(self.app.agent_name.get(), "Lead (t4)")
             with patch("agent_voice.list_terminals", return_value=b'{"terminals": []}'):
@@ -635,31 +636,31 @@ class WindowTests(AgentVoiceTest):
 
         def run(config):
             calls.append(config)
-            self.app.stop.wait(5)
-            self.app.events.put(("ended", None))
+            self.app.engine.stop.wait(5)
+            self.app.engine.events.put(("ended", None))
 
-        self.app.run = run
+        self.app.engine.run = run
         return calls
 
     def test_turning_off_during_a_call_shows_the_window(self):
         self.fake_calls()
         self.press("start")
-        self.wait(lambda: self.app.worker is not None)
+        self.wait(lambda: self.app.engine.worker is not None)
         agent_voice.show_window.assert_not_called()
         agent_voice.turn_on("t5", "Other")  # Its pane gets a Stop button
-        self.wait(lambda: self.app.agent["terminal"] == "t5")
+        self.wait(lambda: self.app.engine.agent["terminal"] == "t5")
         agent_voice.show_window.assert_not_called()
         agent_voice.turn_off()
-        self.wait(lambda: self.app.agent is None)
+        self.wait(lambda: self.app.engine.agent is None)
         agent_voice.show_window.assert_called_once_with(0)
         self.assertIn("still on", self.app.status.get())
-        self.assertIsNotNone(self.app.worker)
-        self.app.stop_call()
-        self.wait(lambda: self.app.worker is None)
+        self.assertIsNotNone(self.app.engine.worker)
+        self.app.engine.stop_call()
+        self.wait(lambda: self.app.engine.worker is None)
         agent_voice.turn_on("t4", "Lead")
-        self.wait(lambda: self.app.agent is not None)
+        self.wait(lambda: self.app.engine.agent is not None)
         agent_voice.turn_off()
-        self.wait(lambda: self.app.agent is None)
+        self.wait(lambda: self.app.engine.agent is None)
         agent_voice.show_window.assert_called_once()
 
     def test_presses_in_herdr_reach_their_buttons(self):
@@ -675,15 +676,15 @@ class WindowTests(AgentVoiceTest):
         self.press("start")
         self.press("interrupt")
         self.wait(lambda: not self.presses())
-        self.assertEqual(self.app.commands.get_nowait(), ("interrupt", None))
+        self.assertEqual(self.app.engine.commands.get_nowait(), ("interrupt", None))
         self.press("stop")
-        self.wait(lambda: self.app.worker is None and self.controls() == ["start"])
+        self.wait(lambda: self.app.engine.worker is None and self.controls() == ["start"])
         self.settle(0.3)
         self.assertEqual(len(calls), 1)
         self.read("One.")
         self.wait(lambda: self.controls() == ["start", "interrupt"])
         self.press("interrupt")
-        self.wait(lambda: self.app.reading is None and self.controls() == ["start", "replay"])
+        self.wait(lambda: self.app.engine.reading is None and self.controls() == ["start", "replay"])
         self.press("replay")
         self.wait(lambda: len(self.spoken) == 2 and self.controls() == ["start", "interrupt"])
         agent_voice.show_window.assert_not_called()
@@ -692,7 +693,7 @@ class WindowTests(AgentVoiceTest):
         calls = self.fake_calls()
         for button, age in (("start", 1), ("stop", 2), ("start", 3), ("start", 4)):
             self.press(button, age=age)
-        self.wait(lambda: calls and self.app.worker is None)
+        self.wait(lambda: calls and self.app.engine.worker is None)
         self.settle(0.3)
         self.assertEqual((len(calls), self.presses()), (1, []))
 
@@ -721,18 +722,18 @@ class WindowTests(AgentVoiceTest):
         window = tk.Toplevel(self.root)
         window.withdraw()
         app = App(window, [], [], {})
-        app.run = started.append
+        app.engine.run = started.append
         self.press("start")  # From before the window was ready
         app.watch_agent()
-        self.assertEqual((app.agent["terminal"], app.worker, started, self.presses()), ("t4", None, [], []))
+        self.assertEqual((app.engine.agent["terminal"], app.engine.worker, started, self.presses()), ("t4", None, [], []))
         window.destroy()
         agent_voice.turn_on("t5", "Other")
         self.press("start", "t5")  # Before the app saw the switch
-        self.wait(lambda: self.app.agent["terminal"] == "t5")
+        self.wait(lambda: self.app.engine.agent["terminal"] == "t5")
         self.assertEqual(self.presses(), [])
         agent_voice.turn_off()
         self.press("start", "t5")
-        self.wait(lambda: self.app.agent is None and not self.presses())
+        self.wait(lambda: self.app.engine.agent is None and not self.presses())
         self.press("start", "t5")
         self.press("start", None)
         self.wait(lambda: not self.presses())
@@ -743,20 +744,20 @@ class WindowTests(AgentVoiceTest):
         calls = self.fake_calls()
         self.stuck = True
         self.read("One.")
-        with patch("app.CLOSE_TIMEOUT", 0.6):
+        with patch("engine.CLOSE_TIMEOUT", 0.6):
             self.press("start")
             self.closing_time()
-        self.assertEqual((calls, self.app.worker, self.presses()), ([], None, []))
+        self.assertEqual((calls, self.app.engine.worker, self.presses()), ([], None, []))
 
     def test_start_without_a_key_shows_the_window(self):
         calls = self.fake_calls()
-        self.app.saved["openai_key"] = ""
+        self.app.engine.saved["openai_key"] = ""
         self.press("start")
         self.wait(lambda: agent_voice.show_window.called)
         agent_voice.show_window.assert_called_once_with(0)
         self.assertEqual(self.app.tabs.select(), str(self.app.settings_tab))
         self.assertIn("Enter both API keys", self.app.settings_status.get())
-        self.assertEqual((calls, self.app.worker, self.controls()), ([], None, ["start"]))
+        self.assertEqual((calls, self.app.engine.worker, self.controls()), ([], None, ["start"]))
 
     def test_controls_are_written_on_change_and_again_after_a_switch(self):
         path = self.folder / "controls.json"
@@ -777,7 +778,7 @@ class WindowTests(AgentVoiceTest):
         with patch("agent_voice.write", side_effect=PermissionError):
             agent_voice.publish_controls(None)
             (self.folder / "agent.json").write_text('{"terminal": "t4", "name": "Lead"}')
-            self.wait(lambda: self.app.agent)
+            self.wait(lambda: self.app.engine.agent)
             self.settle(0.3)
         self.wait(lambda: self.controls() == ["start"])
 
@@ -797,20 +798,20 @@ class WindowTests(AgentVoiceTest):
     def test_closing_cuts_the_reading_and_starts_no_other(self):
         self.read("One.")
         self.reply("Two.")
-        self.wait(lambda: self.app.waiting)
-        reading = self.app.reading
-        with patch("app.CLOSE_TIMEOUT", 10):
+        self.wait(lambda: self.app.engine.waiting)
+        reading = self.app.engine.reading
+        with patch("engine.CLOSE_TIMEOUT", 10):
             self.closing_time()
         reading.thread.join(1)
         self.assertFalse(reading.thread.is_alive())
-        self.assertEqual((len(self.spoken), self.app.waiting), (1, "Two."))
+        self.assertEqual((len(self.spoken), self.app.engine.waiting), (1, "Two."))
 
     def test_window_closes_even_if_the_reading_is_stuck(self):
         self.stuck = True
         self.read("One.")
-        with patch("app.CLOSE_TIMEOUT", 0.3):
+        with patch("engine.CLOSE_TIMEOUT", 0.3):
             self.assertGreaterEqual(self.closing_time(), 0.3)
-        self.assertTrue(self.app.reading.thread.is_alive())
+        self.assertTrue(self.app.engine.reading.thread.is_alive())
 
 
 class MainTests(unittest.TestCase):
@@ -868,10 +869,10 @@ class SpeechTests(unittest.IsolatedAsyncioTestCase):
             with (patch("sounddevice.RawOutputStream", output), patch("sounddevice.query_devices", lambda *a: {"name": "Fake"}),
                   patch("websockets.asyncio.client.connect",
                         lambda url, **options: connect(f"ws://127.0.0.1:{port}", proxy=None, **options))):
-                reading = app_module.Reading(spoken, {"eleven_key": "e", "output": None, "input": None}, events,
+                reading = engine_module.Reading(spoken, {"eleven_key": "e", "output": None, "input": None}, events,
                                              lambda: "one")
                 reading.thread.start()
-                await app_module.asyncio.to_thread(reading.thread.join, 8)
+                await engine_module.asyncio.to_thread(reading.thread.join, 8)
         self.assertFalse(reading.thread.is_alive())
         inputs = [message["inputs"][0] for message in received if "inputs" in message]
         self.assertEqual("".join(item["text"] for item in inputs), spoken + " ")
@@ -891,7 +892,7 @@ class PrivacyTests(unittest.IsolatedAsyncioTestCase):
             yield json.dumps({"error": "bad_input", "message": "Private words", "code": 1008})
 
         for private in (True, False):
-            session = app_module.VoiceSession({"private": private}, queue.SimpleQueue(), threading.Event(),
+            session = engine_module.VoiceSession({"private": private}, queue.SimpleQueue(), threading.Event(),
                                               queue.SimpleQueue(), lambda: "one")
             with self.assertLogs("workspace_voice") as log, self.assertRaises(RuntimeError):
                 await session.receive_speech(server(), 0, None, "one")

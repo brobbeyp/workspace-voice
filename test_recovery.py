@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import settings
-from app import App
+from classic import App
 from engine import Engine, label_voices
 from memory import MEMORY_TOOLS, MemoryStore
 from voice import (INSTRUCTIONS, RATE, SPEECH_MODEL, ConversationDisconnected, SpeechStreamError,
@@ -754,7 +754,7 @@ class CallTabTests(unittest.TestCase):
         app.engine.events.put(("memory", "Remembered: Sam plays the cello."))
         app.poll()
         self.assertEqual(app.memory_note.get(), "Remembered: Sam plays the cello.")
-        with patch("app.subprocess.Popen") as opened:
+        with patch("classic.subprocess.Popen") as opened:
             app.open_memory()
             app.engine.memory.path.write_text("- edited by hand\n", encoding="utf-8")
             app.open_memory()

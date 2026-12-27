@@ -23,7 +23,7 @@ os.environ.pop("OPENAI_API_KEY", None)
 os.environ.pop("ELEVEN_LABS_API_KEY", None)
 
 import agent_voice
-from app import App
+from classic import App
 from engine import DOUBLE_CLICK
 import talk
 import test_agent_voice

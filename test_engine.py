@@ -1069,7 +1069,7 @@ class WindowKeyTests(EngineTest):
     def test_fields_start_and_stay_with_the_key_in_use(self):
         import gc
         import tkinter as tk
-        from app import App
+        from classic import App
 
         settings.save_settings(SAVED, self.path)
         os.environ.update(WINDOWS)

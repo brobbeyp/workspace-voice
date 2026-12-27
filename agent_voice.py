@@ -112,16 +112,41 @@ def close_app():
             app_mutex = None
 
 
+def is_app_window(title, class_name):
+    """Whether a window with these is the app's: the classic one is Tk's, the new one is WinForms'."""
+    return title == "Workspace Voice" and (class_name == "TkTopLevel" or class_name.startswith("WindowsForms10."))
+
+
+def find_window(user):
+    """Return the app's visible or minimized top-level window, or None."""
+    found = []
+    enum_function = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user.EnumWindows.argtypes = [enum_function, wintypes.LPARAM]
+    user.IsWindowVisible.argtypes = [wintypes.HWND]  # Also true while it is minimized
+    for function in (user.GetWindowTextW, user.GetClassNameW):
+        function.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+
+    def look(window, parameter):
+        title, class_name = ctypes.create_unicode_buffer(64), ctypes.create_unicode_buffer(256)
+        if user.IsWindowVisible(window):
+            user.GetWindowTextW(window, title, len(title))
+            user.GetClassNameW(window, class_name, len(class_name))
+            if is_app_window(title.value, class_name.value):
+                found.append(window)
+        return not found  # Carry on until there is one
+
+    user.EnumWindows(enum_function(look), 0)
+    return found[0] if found else None
+
+
 def show_window(timeout=5):
     """Bring the open window forward, waiting for it if it is still starting."""
     user = ctypes.WinDLL("user32")
-    user.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
-    user.FindWindowW.restype = wintypes.HWND
     for function in (user.IsIconic, user.SetForegroundWindow):
         function.argtypes = [wintypes.HWND]
     user.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
     deadline = time.monotonic() + timeout
-    while not (window := user.FindWindowW("TkTopLevel", "Workspace Voice")):
+    while not (window := find_window(user)):
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.05)

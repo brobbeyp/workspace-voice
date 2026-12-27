@@ -21,7 +21,7 @@ from uuid import uuid4
 
 import agent_voice
 import app as app_module
-from app import App
+from classic import App
 import engine as engine_module
 from memory import MemoryStore
 from websockets.asyncio.client import connect
@@ -314,7 +314,7 @@ class SingleInstanceTests(AgentVoiceTest):
     """
 
     def test_simultaneous_launches_give_one_app(self):
-        started = [subprocess.Popen([sys.executable, "-B", "-c", textwrap.dedent(self.HOLD)], cwd=HERE, env=self.environment,
+        started = [subprocess.Popen([sys._base_executable, "-B", "-c", textwrap.dedent(self.HOLD)], cwd=HERE, env=self.environment,
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) for _ in range(4)]
         try:
             answers = [process.stdout.readline().strip() for process in started]
@@ -818,10 +818,11 @@ class MainTests(unittest.TestCase):
     def test_window_follows_the_agent_and_closing_it_turns_off(self):
         steps = Mock()
         with (patch("agent_voice.open_app", return_value=True), patch("agent_voice.close_app", steps.close_app),
-              patch("app.App", return_value=Mock(watch_agent=steps.watch_agent)),
-              patch("app.tk.Tk", return_value=Mock(mainloop=steps.mainloop)),
+              patch("classic.App", return_value=Mock(watch_agent=steps.watch_agent)),
+              patch("classic.tk.Tk", return_value=Mock(mainloop=steps.mainloop)),
               patch("app.configure_logging", return_value=False), patch("app.install_hooks"), patch("app.device_label"),
-              patch("sounddevice.query_devices"), patch("sounddevice.query_hostapis"), patch("sys.argv", ["app.py"])):
+              patch("sounddevice.query_devices"), patch("sounddevice.query_hostapis"),
+              patch("sys.argv", ["app.py", "--classic"])):
             app_module.main()
             self.assertEqual(steps.mock_calls, [call.watch_agent(), call.mainloop(), call.close_app()])
             steps.reset_mock()

@@ -20,6 +20,7 @@ classifiers = [
 dependencies = [
     "sounddevice>=0.5,<1",
     "websockets>=15,<17",
+    "pywebview>=6.2,<7",
 ]
 
 [project.optional-dependencies]

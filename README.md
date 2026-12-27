@@ -34,22 +34,32 @@ setx OPENAI_API_KEY your_openai_api_key_here
 setx ELEVEN_LABS_API_KEY your_elevenlabs_api_key_here
 ```
 
-Then open the app again. Which key is used, for each one:
+Then open the app again. While a key is missing, the app opens on a short setup: enter and test the keys, then choose a voice, a microphone and speakers. Which key is used, for each one:
 
-- After you click **Save settings**, a key saved in Settings is used. If none is saved, the Windows one is used.
-- Before the first **Save settings** in this version, the Windows key still wins over a saved one, so an old saved key can't suddenly take over.
-- Leave a field empty, or as the Windows key, to keep using the Windows one. It is never copied into the settings file.
+- After you click **Save**, a key saved in Settings is used. If none is saved, the Windows one is used.
+- Before the first save, the Windows key still wins over a saved one, so an old saved key can't suddenly take over.
+- Key fields start empty, because saved keys are never shown. Leave a field empty to keep the key in use, type to replace it, or click **Remove saved key** and then **Save** to go back to the Windows one. A Windows key is never copied into the settings file.
 
-The line under each field says which is in use. **Test keys** checks the keys typed in the fields without saving them. It lists the OpenAI models, which is free, and lists your ElevenLabs voices. An ElevenLabs key without the Voices (Read) permission fails this test even if it can speak.
+The line under each field says which is in use. Each **Test** button checks one key, as it would be after saving, without saving it. For OpenAI it lists the models and for ElevenLabs your voices, both free. An ElevenLabs key without the Voices (Read) permission fails this test even if it can speak.
 
-The voice is not read from the environment. Choose it from the Voice list on the Call tab: it is saved right away and applies from the next reply, even during a call. The list needs an ElevenLabs key with the Voices (Read) permission. Click Refresh after changing the voices in your account.
+The voice is not read from the environment. Choose it from the Voice list: it is saved right away and applies from the next reply, even during a call. The list needs an ElevenLabs key with the Voices (Read) permission. Click Refresh after changing the voices in your account.
 
-If the list is unavailable, or a voice is not in it, paste its ID under Settings and click Save settings. The default is `nCS9KsZnxxk2JLwnb4tJ`.
+If the list is unavailable, or a voice is not in it, open Settings, click **Use a voice ID instead**, paste the ID and click **Save**. The default is `nCS9KsZnxxk2JLwnb4tJ`.
 
-The Call tab also shows the conversation model, speech model, microphone and speakers in use. Change the devices under Settings; they apply to the next call. To use another conversation model, set `WORKSPACE_VOICE_OPENAI_MODEL` before opening the app.
+**Preview** in Settings plays the sample ElevenLabs keeps for the voice, on the speakers selected there. No speech is generated. It is unavailable during a call, a reading or a recording.
+
+**Details**, at the bottom of the window, shows the conversation model, speech model, microphone and speakers in use. Change the devices under Settings; they apply to the next call. To use another conversation model, set `WORKSPACE_VOICE_OPENAI_MODEL` before opening the app.
+
+### The window
+
+The window shows what the app is doing, one main button (**Start call**, **End call** or **Send**), and the conversation: what you said, the assistant's replies and the agent's. The last 200 entries are kept until the app closes and are never written to disk. **Clear** empties them. **Esc** is Interrupt.
+
+**Hide conversation** takes the text out of the window, for when you share your screen, and remembers that choice in `%LOCALAPPDATA%\WorkspaceVoice\window.json`. Nothing is lost: **Show conversation** brings it back.
+
+The window is drawn with the files in `web/` in Windows' WebView2, and nothing is served or loaded from the internet by it. If pywebview or WebView2 is missing, or with `python app.py --classic`, the older tkinter window opens instead. It is a fallback and gets no new features.
 
 ### Memory between calls
-The assistant keeps short, dated facts between calls: lasting goals, preferences, decisions, people and projects it hears about, plus anything you ask it to remember. Say "forget that" or "that's changed" to update them. A notice on the Call tab shows what was saved, updated or forgotten.
+The assistant keeps short, dated facts between calls: lasting goals, preferences, decisions, people and projects it hears about, plus anything you ask it to remember. Say "forget that" or "that's changed" to update them. A notice under **Details** shows what was saved, updated or forgotten; warnings and failures also show outside it.
 
 - Click **Open memory** to read, edit or delete entries in Notepad. They are plain text, one fact per line, in `%LOCALAPPDATA%\WorkspaceVoice\memories.md`. Your edits apply from the next call. If you edit during a call, save promptly and reopen the file before editing again, because Notepad can overwrite what the assistant saved while it was open.
 - Only one Workspace Voice window can be open. Opening it again brings the first window forward.
@@ -57,7 +67,7 @@ The assistant keeps short, dated facts between calls: lasting goals, preferences
 - The saved facts are sent to OpenAI at the start of every call. Keep passwords, keys and card, bank or ID numbers out of the file. The app refuses to save some common kinds, but it cannot catch them all.
 
 ### Hearing one Herdr agent
-Click the speaker button on a Claude Code, Antigravity CLI, Codex CLI or Gemini CLI pane in Herdr to have that agent's replies read aloud in your chosen voice. This opens the app if needed. Click it again to turn it off, or click another agent's button to switch. The Call tab shows which agent is on.
+Click the speaker button on a Claude Code, Antigravity CLI, Codex CLI or Gemini CLI pane in Herdr to have that agent's replies read aloud in your chosen voice. This opens the app if needed. Click it again to turn it off, or click another agent's button to switch. The window shows which agent is on.
 
 - Only one agent is read at a time, and it always starts off: closing the app turns it off, and so does the agent ending.
 - Reading a reply uses only ElevenLabs, not OpenAI or the microphone (talking to the agent, below, uses both). The text of each reply is sent to ElevenLabs.
@@ -73,7 +83,7 @@ Click the microphone button on that agent's pane, or **Talk to agent** in the ap
 - The recording is sent to OpenAI to become text, using the microphone chosen in Settings. It is kept in memory only, never in a file, and your words are not logged.
 - The message goes to the agent whose voice was on when you started. If you switch agents, turn the voice off or the agent ends, nothing is sent.
 - Nothing is typed while the agent waits for a permission or an answer. Answer it in its pane first.
-- If your words could not be sent, they stay in the app's text box to copy, and the status line says why. If it says they may or may not have arrived, or may not have been submitted, look at the agent's pane before sending them again.
+- If your words could not be sent, they stay in the window to copy, and the status line says why. If it says they may or may not have arrived, or may not have been submitted, look at the agent's pane before sending them again.
 - After 5 minutes the microphone turns off. The words are shown in the app but not sent.
 - Marks that agents read as commands (`/ ! # @ $`) are removed from the start of a message, so you can't run a command by voice.
 - If you have an unfinished message typed in the agent's pane, Herdr waits up to a minute for you to finish it before typing yours.
@@ -118,7 +128,7 @@ Settings, including saved keys, are stored encrypted for your Windows account in
 
 1. Install dependencies:
    ```bash
-   pip install sounddevice websockets
+   pip install -r requirements.txt
    ```
 
 2. Open the app and enter your API keys under Settings, or set them as Windows environment variables (see Configuration).
@@ -128,7 +138,7 @@ Settings, including saved keys, are stored encrypted for your Windows account in
 If the app says to enter your API keys, or a service refuses one:
 
 1. Open Settings. The line under each key field says whether the key saved there or the Windows one is in use.
-2. Click **Test keys** to check them.
+2. Click **Test** beside each key to check it.
 3. A change to a Windows environment variable applies when the app is opened again.
 
 ## Files Included
@@ -138,7 +148,10 @@ If the app says to enter your API keys, or a service refuses one:
 - `agent_voice.py`: Which Herdr agent is read aloud, and its replies
 - `talk.py`: Records a message for the Herdr agent, turns it into text and sends it
 - `engine.py`: Everything the app does apart from drawing the window: settings, keys, calls and the agent
-- `app.py`: The window, which shows what the engine holds and passes clicks on
+- `app.py`: Starts the app and chooses the window
+- `window.py`: The window's Python side: runs the engine and answers the page's calls
+- `web/`: The page the window shows
+- `classic.py`: The older tkinter window
 - `settings.py`: The encrypted settings file
 - `launcher.py`: Simple launcher script
 - `launch.bat`: Windows batch file for easy launching

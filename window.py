@@ -270,6 +270,7 @@ class Host:
         self.loaded = threading.Event()  # The page has asked for its first changes
         self.closing = threading.Event()
         self.timed_out = False
+        self.window_gone = False  # The GUI loop has ended, or never started
         self.saves = 0
         self.settings_wanted = 0
         self.microphones = (0, None, {})  # Request number, call token and label to device
@@ -285,7 +286,8 @@ class Host:
         self.thread.start()
 
     def stop(self):
-        """End the engine thread, turning the microphone off. False if it is still running."""
+        """End the engine thread once the window is gone, turning the microphone off. False if it is still running."""
+        self.window_gone = True  # Destroying a window that never appeared would block
         self.closing.set()
         if self.thread.ident is not None:
             self.thread.join(CLOSE_TIMEOUT + 3)
@@ -501,7 +503,7 @@ class Host:
                 self.closed = done
                 self.gone = not done
                 self.start_over()
-        if done:
+        if done and not self.window_gone:
             self.close_window()
 
     def serve(self, engine):

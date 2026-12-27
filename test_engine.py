@@ -19,6 +19,7 @@ import time
 from types import SimpleNamespace
 import unittest
 import urllib.error
+import urllib.request
 from unittest.mock import Mock, patch
 
 # Before anything can read it: no test may ever use the real key
@@ -850,6 +851,14 @@ class PreviewRequestTests(EngineTest):
                 self.assertIn("could not be read", self.problem(details=json.dumps({"preview_url": address}).encode()))
                 self.assertEqual(len(self.requests), 1)
         self.assertTrue(voice.sample_address_allowed("https://storage.googleapis.com:443/a.mp3?x=1"))
+
+    def test_a_real_answer_is_read_up_to_its_limit(self):
+        opener = urllib.request.build_opener(voice.NoRedirects).open
+        request = urllib.request.Request(f"{self.service.url}/anything")
+        body = voice.read_limited(opener, request, 1000)
+        self.assertTrue(body.startswith(b'{"data"'))
+        with self.assertRaises(voice.PreviewProblem):
+            voice.read_limited(opener, request, len(body) - 1)
 
     def test_a_redirect_is_not_followed(self):
         elsewhere = serve(self)

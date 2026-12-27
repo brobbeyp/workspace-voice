@@ -599,8 +599,9 @@ class StartingTests(WindowTest):
             raise RuntimeError("no window")
 
         before = threading.active_count()
-        with self.assertRaises(window.StartFailed):
+        with self.assertRaises(window.StartFailed), patch("window.Host.close_window") as destroy:
             self.run_window(fail)
+        destroy.assert_not_called()  # There is no window, and pywebview would wait for one to appear
         self.assertLessEqual(threading.active_count(), before + 2)  # The voice list may still be on its way
 
         def fail_later(api):

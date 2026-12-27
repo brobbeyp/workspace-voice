@@ -1,5 +1,7 @@
 """Offline checks of the engine without its window. Run with python -B -m unittest test_engine."""
 
+import asyncio
+import http.client
 import http.server
 import io
 import json
@@ -16,6 +18,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
+import urllib.error
 from unittest.mock import Mock, patch
 
 # Before anything can read it: no test may ever use the real key
@@ -24,8 +27,11 @@ os.environ.pop("ELEVEN_LABS_API_KEY", None)
 
 import engine
 from engine import Engine
-from memory import MemoryStore
+import memory
+from memory import MemoryStore, describe_memory, run_memory_tool
 import settings
+import voice
+from voice import VoiceSession
 
 
 HERE = Path(__file__).resolve().parent
@@ -414,7 +420,8 @@ class KeyCheckTests(EngineTest):
         app = self.engine()
         for status, openai, eleven in (
             (401, "OpenAI: The key was refused.", "did not accept"),
-            (403, "OpenAI: The key is valid but may lack permissions, so try a call.", "did not accept"),
+            (403, "OpenAI: The key is accepted, but it can't list models, which restricted keys often can't. "
+                  "Start a call to be sure.", "did not accept"),
             (500, "OpenAI: Unexpected answer (HTTP 500). Try again later.", "HTTP 500"),
         ):
             self.service.answer = status, {}
@@ -483,6 +490,577 @@ class KeyCheckTests(EngineTest):
         app.events.put(("key_test", (2, "openai", "New")))
         app.poll()
         self.assertEqual(app.state["openai_test"], "OpenAI: New")
+
+
+class PhaseTests(EngineTest):
+    AGENT = {"terminal": "t4", "name": "Lead"}
+
+    def post(self, app, *events):
+        for event in events:
+            app.events.put(event)
+        app.poll()
+        return app.state["phase"]
+
+    def test_a_call_names_its_phase(self):
+        app = self.engine()
+        self.assertEqual(app.state["phase"], "ready")
+        app.run = lambda config: None
+        app.start()
+        self.assertEqual(app.state["phase"], "connecting")
+        for phase in ("connecting", "listening", "thinking", "speaking", "problem", "reconnecting"):
+            self.assertEqual(self.post(app, ("phase", phase)), phase)
+        self.assertEqual(self.post(app, ("phase", "ready")), "listening")  # "Ready" during a call
+        self.assertEqual(self.post(app, ("reconnecting", None)), "reconnecting")
+        app.stop_call()
+        self.assertEqual(app.state["phase"], "stopping")
+        self.assertEqual(self.post(app, ("phase", "listening")), "stopping")  # Said just before it stopped
+        self.assertEqual(self.post(app, ("ended", None)), "ready")
+
+    def test_a_call_that_fails_is_a_problem_until_the_next_phase(self):
+        for failure in (RuntimeError("broken"), OSError("broken"), ValueError("broken")):
+            with self.subTest(failure=failure):
+                app = self.engine()
+                with patch("engine.VoiceSession.run", side_effect=failure), \
+                        patch("engine.should_reconnect", return_value=False):
+                    app.start()
+                    self.wait(app, lambda: app.worker is None)
+                self.assertEqual(app.state["phase"], "problem")
+                app.run = lambda config: None
+                app.start()
+                self.assertEqual(app.state["phase"], "connecting")
+                self.assertEqual(self.post(app, ("ended", None)), "ready")
+
+    def test_a_message_names_its_phase(self):
+        app = self.engine()
+        app.agent = self.AGENT
+        with patch("engine.Talk") as talk:
+            talk.return_value = Mock(phase="recording", terminal="t4")
+            talk.return_value.name = "Lead"
+            app.start_talk()
+            talk = app.talk
+            self.assertEqual(app.state["phase"], "connecting")
+            self.assertEqual(self.post(app, ("talk", (talk, ("listening", None)))), "recording")
+            talk.finish.side_effect = lambda: setattr(talk, "phase", "writing")
+            app.send_talk()
+            self.assertEqual(app.state["phase"], "sending")
+            self.assertEqual(self.post(app, ("talk", (talk, ("closed", None)))), "sending")
+            self.assertEqual(self.post(app, ("talk", (talk, ("sending", None)))), "sending")
+            self.assertEqual(self.post(app, ("talk", (talk, ("ended", ("Sent.", "Hi", True))))), "ready")
+            app.talk_ended = float("-inf")
+            talk.phase = "recording"
+            app.start_talk()
+            self.assertEqual(self.post(app, ("talk", (app.talk, ("ended", ("Not sent.", "Hi", False))))), "problem")
+            app.start_talk()
+            app.interrupt()
+            self.assertEqual(app.state["phase"], "ready")  # Canceling is no failure
+
+    def test_a_reading_names_its_phase(self):
+        app = self.engine()
+        app.waiting = "Hello."
+        with patch("engine.Reading") as reading:
+            reading.return_value = Mock(stop=threading.Event())
+            app.read_next()
+            current = app.reading
+            self.assertEqual(app.state["phase"], "thinking")
+            self.assertEqual(self.post(app, ("reading", (current, ("phase", "speaking")))), "speaking")
+            self.assertEqual(self.post(app, ("reading", (current, ("phase", "ready")))), "ready")
+            self.assertEqual(self.post(app, ("reading", (current, ("ended", None)))), "ready")
+            for phase in ("problem", "speaking"):
+                app.waiting = "Again."
+                app.read_next()
+                events = [("reading", (app.reading, ("phase", phase))), ("reading", (app.reading, ("ended", None)))]
+                self.assertEqual(self.post(app, *events), "problem" if phase == "problem" else "ready")
+
+    def test_saving_leaves_the_phase_alone_while_something_is_on(self):
+        app = self.engine()
+        arguments = ("", "", "one", "Windows default", "Windows default")
+        for name, value in (("worker", Mock()), ("talk", Mock()), ("reading", Mock(stop=threading.Event()))):
+            with self.subTest(name=name):
+                setattr(app, name, value)
+                app.show(status="Busy", phase="speaking")
+                self.assertTrue(app.save(*arguments))
+                self.assertEqual((app.state["status"], app.state["phase"]), ("Busy", "speaking"))
+                setattr(app, name, None)
+        self.assertTrue(app.save(*arguments))
+        self.assertEqual((app.state["status"], app.state["phase"]), ("Settings saved", "ready"))
+
+    def test_the_session_reports_a_phase_beside_each_status(self):
+        events = queue.SimpleQueue()
+        session = VoiceSession({}, events, threading.Event(), queue.SimpleQueue(), lambda: "one")
+        session.report("thinking", "Thinking")
+        self.assertEqual([events.get_nowait(), events.get_nowait()], [("status", "Thinking"), ("phase", "thinking")])
+
+
+class ConversationTests(EngineTest):
+    def post(self, app, *events):
+        for event in events:
+            app.events.put(event)
+        app.poll()
+
+    def said(self, app):
+        return [(entry["who"], entry["text"]) for entry in app.conversation]
+
+    def test_words_are_passed_on_once_in_the_order_spoken_before_the_reply(self):
+        events = queue.SimpleQueue()
+        session = VoiceSession({}, events, threading.Event(), queue.SimpleQueue(), lambda: "one")
+        sent = []
+
+        async def send(kind, **payload):
+            sent.append(kind)
+            if kind == "response.create":
+                events.put(("asked", None))
+
+        async def talk():
+            for item in ("first", "noise", "second", "third"):
+                session.spoken_order.append(item)
+                session.pending_turns[item] = (False, None)
+            await session.resolve_turn("second", "  Two  ", send)  # Transcribed before the turn before it
+            self.assertTrue(events.empty())
+            await session.resolve_turn("first", "One", send)
+            await session.resolve_turn("noise", "[cough]", send)
+            await session.resolve_turn("third", None, send)  # Answered without a transcript
+            await session.resolve_turn("third", "Late", send)
+
+        asyncio.run(talk())
+        passed = []
+        while not events.empty():
+            passed.append(events.get_nowait())
+        passed = [event for event in passed if event[0] in ("said", "asked")]
+        self.assertEqual(passed, [("said", "One"), ("said", "Two"), ("said", None), ("asked", None)])
+
+    def test_the_conversation_keeps_who_said_what_in_order(self):
+        app = self.engine()
+        changes = []
+        app.conversation_changed = changes.append
+        app.run = lambda config: None
+        app.start()
+        self.assertEqual(self.said(app), [])  # Nothing above the first call to divide it from
+        self.post(app, ("said", "Question"), ("reply_start", None), ("text", "An "), ("text", "answer."),
+                  ("said", None), ("reply_start", None), ("text", "Sorry?"), ("ended", None))
+        self.assertEqual(self.said(app), [("you", "Question"), ("assistant", "An answer."),
+                                          ("you", "(words not available)"), ("assistant", "Sorry?")])
+        numbers = [entry["number"] for entry in app.conversation]
+        self.assertEqual(numbers, sorted(set(numbers)))
+        self.assertIs(changes[2], app.conversation[1])  # The same entry, grown in place
+        app.start()
+        self.assertEqual(self.said(app)[-1], ("divider", "New call"))
+        self.post(app, ("ended", None))
+        app.start()
+        self.assertEqual([entry["who"] for entry in app.conversation].count("divider"), 1)
+
+    def test_agent_replies_and_sent_messages_are_added_and_replay_adds_nothing(self):
+        app = self.engine()
+        app.agent = {"terminal": "t4", "name": "Lead"}
+        with patch("engine.Reading") as reading:
+            reading.return_value = Mock(stop=threading.Event())
+            app.waiting = "Done."
+            app.read_next()
+            app.reading = None
+            app.show(replay_enabled=True)
+            app.replay()
+            self.assertEqual(self.said(app), [("agent", "Done.")])
+            app.reading = None
+        for words, sent in (("Kept", False), ("Please test", True)):
+            app.talk = Mock(phase="writing", terminal="t4")
+            app.talk.name = "Lead"
+            self.post(app, ("talk", (app.talk, ("ended", ("Status.", words, sent)))))
+        self.assertEqual(self.said(app), [("agent", "Done."), ("you", "Please test")])
+        self.assertEqual([entry["name"] for entry in app.conversation], ["Lead", "Lead"])
+
+    def test_unsent_words_are_state_until_cleared(self):
+        app = self.engine()
+        app.talk = Mock(phase="writing", terminal="t4")
+        self.post(app, ("talk", (app.talk, ("ended", ("Not sent.", "Kept words", False)))))
+        self.assertEqual((app.state["unsent"], app.state["unsent_reason"]), ("Kept words", "Not sent."))
+        self.assertEqual(self.said(app), [])
+        app.clear_conversation()
+        self.assertEqual((app.unsent, app.state["unsent"], app.state["unsent_reason"]), ("", "", ""))
+
+    def test_only_the_last_entries_are_kept_and_clear_empties_them(self):
+        app = self.engine()
+        for number in range(engine.CONVERSATION_LIMIT + 5):
+            app.add_entry("you", str(number))
+        self.assertEqual(len(app.conversation), 200)
+        self.assertEqual(app.conversation[0]["text"], "5")
+        changes = []
+        app.conversation_changed = changes.append
+        self.post(app, ("reply_start", None), ("text", "Half "))
+        app.clear_conversation()
+        self.assertEqual((app.conversation, changes[-1]), ([], None))
+        self.post(app, ("text", "the rest."))
+        self.assertEqual(self.said(app), [("assistant", "the rest.")])
+
+    def test_nothing_said_is_logged_or_written(self):
+        app = self.engine()
+        app.run = lambda config: None
+        before = sorted(path.name for path in self.local.rglob("*"))
+        app.start()
+        self.post(app, ("said", "private-words"), ("reply_start", None), ("text", "private-reply"), ("ended", None))
+        app.clear_conversation()
+        self.assertNotIn("private-", self.log.getvalue())
+        self.assertEqual(sorted(path.name for path in self.local.rglob("*")), before)
+
+
+class MemoryNoticeTests(EngineTest):
+    """These run memory.py's own messages, so a change to how one starts fails here."""
+
+    def warnings_of(self, note):
+        app = self.engine()
+        app.events.put(("memory", note))
+        app.poll()
+        self.assertEqual(app.state["memory_note"], note)  # The classic window still shows it all
+        return app.state["memory_changes"], app.state["memory_warnings"]
+
+    def test_every_warning_and_failure_is_shown_in_full(self):
+        store = MemoryStore(self.local / "memories.md")
+        notices = []
+
+        def tool(name, **arguments):
+            worked, notice, _ = run_memory_tool(store, name, json.dumps(arguments))
+            self.assertFalse(worked)
+            notices.append(notice)
+
+        tool("save_memory", fact="x" * 400)
+        tool("save_memory", fact="...")
+        tool("save_memory", fact="damaged \ud800")
+        tool("save_memory", fact="The password is hunter2")
+        tool("forget_memory", reference="nothing")
+        tool("save_memory")
+        with patch.object(MemoryStore, "write", return_value=False):
+            tool("save_memory", fact="A fact")
+        with patch.object(Path, "write_bytes", side_effect=OSError):
+            tool("save_memory", fact="A fact")
+        with patch("memory.MEMORY_LIMIT", 1):
+            tool("save_memory", fact="A fact")
+        for content, limit in ((b"- A fact\n", 1), (b"- A fact\n", 10), (b"\0", 8000), (b"\xff", 8000)):
+            store.path.write_bytes(content)
+            with patch("memory.MEMORY_LIMIT", limit):
+                notices.append(describe_memory(store)[1])
+        notices.append(voice.TOOLS_SKIPPED)
+        self.assertEqual(len(set(notices)), len(notices))
+        for notice in notices:
+            with self.subTest(notice=notice):
+                self.assertTrue(notice)
+                self.assertEqual(self.warnings_of(notice), ("", notice))
+
+    def test_changes_and_unknown_lines_are_changes(self):
+        store = MemoryStore(self.local / "memories.md")
+        saved = run_memory_tool(store, "save_memory", json.dumps({"fact": "That is 1 characters"}))
+        updated = run_memory_tool(store, "update_memory", json.dumps(
+            {"reference": saved[2]["reference"], "fact": "Memory is full of cellos"}))
+        forgotten = run_memory_tool(store, "forget_memory", json.dumps({"reference": updated[2]["reference"]}))
+        for notice in (saved[1], updated[1], forgotten[1], "Something new about Sam."):
+            with self.subTest(notice=notice):
+                self.assertEqual(self.warnings_of(notice), (notice, ""))
+        note = f"{saved[1]}\n{voice.TOOLS_SKIPPED}"
+        self.assertEqual(self.warnings_of(note), (saved[1], voice.TOOLS_SKIPPED))
+
+
+class OneKeyTests(EngineTest):
+    def test_testing_one_service_leaves_the_other(self):
+        app = self.engine()
+        app.test_keys("typed-secret")
+        self.wait(app, lambda: app.state["openai_test"] == "OpenAI: The key works.")
+        self.assertEqual(app.state["eleven_test"], "")
+        self.assertEqual([path for path, _ in self.service.requests], ["/v1/models"])
+        app.test_keys(eleven_key="typed-secret")
+        self.wait(app, lambda: app.state["eleven_test"] == "ElevenLabs: The key works.")
+        self.assertEqual(app.state["openai_test"], "OpenAI: The key works.")
+
+    def test_an_old_result_is_ignored_for_its_own_service_only(self):
+        app = self.engine()
+        with patch("engine.threading.Thread"):
+            app.test_keys("typed-secret", "typed-secret")
+            app.test_keys("typed-secret")
+        app.events.put(("key_test", (1, "openai", "Old")))
+        app.events.put(("key_test", (1, "eleven", "Current")))
+        app.poll()
+        self.assertEqual((app.state["openai_test"], app.state["eleven_test"]),
+                         ("OpenAI: Testing…", "ElevenLabs: Current"))
+
+    def test_the_key_after_save(self):
+        app = self.engine({**SAVED, "keys_confirmed": True}, windows=True)
+        for typed, expected in ((None, "saved-openai-key"), ("", "windows-openai-key"), ("  ", "windows-openai-key"),
+                                (" typed-secret ", "typed-secret")):
+            self.assertEqual(app.key_after_save("openai", typed), expected)
+        os.environ.pop("OPENAI_API_KEY")
+        self.assertEqual(app.key_after_save("openai", ""), "")
+        self.assertEqual(app.state["saved_keys"], {"openai": True, "eleven": True})
+
+
+class Answer(io.BytesIO):
+    def read(self, *arguments):
+        raise AssertionError("read without a limit")
+
+
+class PreviewRequestTests(EngineTest):
+    SAMPLE = "https://storage.example.com/sample.mp3"
+
+    def opener(self, details=None, sample=b"mp3-bytes"):
+        self.requests = []
+        details = json.dumps({"preview_url": self.SAMPLE}).encode() if details is None else details
+
+        def open_url(request, timeout):
+            self.requests.append((request, timeout))
+            answer = details if len(self.requests) == 1 else sample
+            if isinstance(answer, Exception):
+                raise answer
+            return Answer(answer)
+
+        return open_url
+
+    def problem(self, **options):
+        with self.assertRaises(voice.PreviewProblem) as raised:
+            voice.preview_sample("typed-secret", "one", open_url=self.opener(**options))
+        self.assertNotIn("typed-secret", str(raised.exception))
+        return str(raised.exception)
+
+    def test_the_key_goes_to_elevenlabs_only_as_an_unredirected_header(self):
+        with patch("voice.VOICE_URL", "https://api.elevenlabs.io/v1/voices"):
+            sample = voice.preview_sample("typed-secret", "a/b?c #", open_url=self.opener())
+        self.assertEqual(sample, b"mp3-bytes")
+        (details, timeout), (download, _) = self.requests
+        self.assertEqual(details.full_url, "https://api.elevenlabs.io/v1/voices/a%2Fb%3Fc%20%23")
+        self.assertEqual(details.unredirected_hdrs, {"Xi-api-key": "typed-secret"})
+        self.assertEqual((details.headers, timeout), ({}, 10))
+        self.assertEqual(download.full_url, self.SAMPLE)
+        self.assertEqual((download.headers, download.unredirected_hdrs), ({}, {}))
+
+    def test_bad_answers_are_said_plainly(self):
+        self.assertIn("no sample", self.problem(details=b"{}"))
+        self.assertIn("no sample", self.problem(details=b'{"preview_url": null}'))
+        for details in (b"not json", b"[]", b'{"preview_url": 7}'):
+            self.assertIn("could not be read", self.problem(details=details))
+        self.assertIn("too large", self.problem(details=b" " * (voice.VOICE_DETAILS_LIMIT + 1)))
+        self.assertIn("too large", self.problem(sample=b"x" * (voice.SAMPLE_LIMIT + 1)))
+        for error in (OSError(), TimeoutError(), http.client.IncompleteRead(b"")):
+            self.assertIn("Check the network", self.problem(details=error))
+            self.assertIn("Check the network", self.problem(sample=error))
+        for status, part in ((401, "did not accept the key"), (404, "does not know"), (500, "HTTP 500")):
+            error = urllib.error.HTTPError("u", status, "typed-secret", {}, io.BytesIO(b"typed-secret"))
+            self.assertIn(part, self.problem(details=error))
+
+    def test_only_a_public_https_address_is_downloaded_from(self):
+        for address in ("http://storage.example.com/a", "file:///c:/a", "https://127.0.0.1/a", "https://[::1]/a",
+                        "https://10.0.0.1/a", "https://2130706433/a", "https://127.1/a", "https://0x7f.0x1/a",
+                        "https://localhost/a", "https://a.localhost/a", "https://localhost./a", "https://intranet/a",
+                        "https://storage.example.com:8443/a", "https://user@storage.example.com/a", "https:///a",
+                        "https://storage.example.com:bad/a"):
+            with self.subTest(address=address):
+                self.assertIn("could not be read", self.problem(details=json.dumps({"preview_url": address}).encode()))
+                self.assertEqual(len(self.requests), 1)
+        self.assertTrue(voice.sample_address_allowed("https://storage.googleapis.com:443/a.mp3?x=1"))
+
+    def test_a_redirect_is_not_followed(self):
+        elsewhere = serve(self)
+        for status in (301, 302, 307, 308):
+            self.service.answer = status, {"Location": f"{elsewhere.url}/taken"}
+            with patch("voice.VOICE_URL", f"{self.service.url}/v1/voices"):
+                with self.assertRaises(voice.PreviewProblem):
+                    voice.preview_sample("typed-secret", "one")
+        self.assertEqual(elsewhere.requests, [])
+        self.assertIsNone(voice.NoRedirects().redirect_request(None, None, 302, "", {}, "https://elsewhere"))
+
+
+class Speakers:
+    """Stands in for sounddevice's output stream and records what is played."""
+
+    def __init__(self, test):
+        self.streams = []
+        self.failure = None
+        self.hold = threading.Event()
+        self.hold.set()
+        speakers = self
+
+        class Stream:
+            def __init__(self, **options):
+                self.options, self.played, self.calls = options, bytearray(), []
+                speakers.streams.append(self)
+
+            def start(self):
+                self.calls.append("start")
+
+            def write(self, data):
+                speakers.hold.wait(5)
+                if speakers.failure:
+                    raise speakers.failure
+                self.played.extend(data)
+
+            def stop(self):
+                self.calls.append("stop")
+
+            def abort(self):
+                self.calls.append("abort")
+
+            def close(self):
+                self.calls.append("close")
+
+        for change in (patch("sounddevice.RawOutputStream", Stream),
+                       patch("sounddevice.query_devices", return_value=DEVICES),
+                       patch("sounddevice.query_hostapis", return_value=[{"name": "MME"}])):
+            change.start()
+            test.addCleanup(change.stop)
+
+
+DEVICES = [{"name": "USB speakers", "hostapi": 0, "max_input_channels": 0, "max_output_channels": 2}]
+SPEAKERS = "USB speakers · MME (0)"
+
+
+class PreviewTests(EngineTest):
+    SAMPLES = bytes(range(200)) * 24
+
+    def setUp(self):
+        super().setUp()
+        self.speakers = Speakers(self)
+        self.asked = []
+
+        def sample(key, voice_id):
+            self.asked.append((key, voice_id))
+            return b"mp3-bytes"
+
+        change = patch("engine.preview_sample", side_effect=sample)
+        self.sample = change.start()
+        self.addCleanup(change.stop)
+
+    def app(self, saved=SAVED):
+        settings.save_settings(saved, self.path)
+        app = Engine(DEVICES, [{"name": "MME"}], open_settings=self.opened, bring_forward=self.forward)
+        self.addCleanup(app.stop_preview)
+        return app
+
+    def fetched(self, app, label=SPEAKERS, voice_id="one", key="typed-secret"):
+        app.preview(voice_id, key, label)
+        self.wait(app, lambda: app.state["preview"]["stage"] != "loading")
+        return app.state["preview"]["number"]
+
+    def idle(self, app):
+        self.wait(app, lambda: app.state["preview"]["stage"] == "idle")
+        return app.state["preview_note"]
+
+    def test_a_preview_plays_on_the_chosen_and_the_default_device(self):
+        app = self.app()
+        for label, device in ((SPEAKERS, 0), ("Windows default", None)):
+            with self.subTest(label=label):
+                number = self.fetched(app, label)
+                self.assertEqual(app.state["preview"]["stage"], "sample")
+                self.assertEqual(app.sample(number), b"mp3-bytes")
+                self.assertEqual(app.sample(number - 1), b"")
+                app.preview_play(number, self.SAMPLES)
+                self.assertEqual(app.state["preview"]["stage"], "playing")
+                self.assertEqual(self.idle(app), "")
+                stream = self.speakers.streams[-1]
+                self.assertEqual((stream.options["device"], stream.options["samplerate"]), (device, 24000))
+                self.assertEqual(bytes(stream.played), self.SAMPLES)
+                self.assertEqual(stream.calls, ["start", "stop", "close"])
+        self.assertEqual(self.asked[0], ("typed-secret", "one"))
+        self.assertEqual(app.sample(number), b"")
+        self.assert_private(app)
+        self.assertNotIn("mp3-bytes", json.dumps(app.snapshot()) + self.log.getvalue())
+
+    def test_an_unavailable_or_failing_device_is_said_and_no_other_is_used(self):
+        app = self.app({**SAVED, "output": ["Old speakers", "MME"]})
+        number = self.fetched(app, "Old speakers · MME (unavailable)")
+        app.preview_play(number, self.SAMPLES)
+        self.assertIn("unavailable or failed", self.idle(app))
+        self.assertEqual(self.speakers.streams, [])
+        self.speakers.failure = OSError("broken")
+        app.preview_play(self.fetched(app), self.SAMPLES)
+        self.assertIn("unavailable or failed", self.idle(app))
+        self.assertEqual(len(self.speakers.streams), 1)
+
+    def test_bad_samples_keys_and_voices(self):
+        app = self.app()
+        for samples in (b"", b"x", bytes(engine.PREVIEW_LIMIT + 2)):
+            app.preview_play(self.fetched(app), samples)
+            self.assertEqual(self.idle(app), "The sample could not be read.")
+        self.assertEqual(self.speakers.streams, [])
+        app.preview_failed(self.fetched(app))
+        self.assertEqual(self.idle(app), "The sample could not be read.")
+        self.sample.reset_mock()
+        for voice_id, key, note in (("", "typed-secret", "Choose a voice to preview."), ("one", "", "No key entered."),
+                                    ("one", "typed\nsecret", "The key contains invalid characters.")):
+            app.preview(voice_id, key, SPEAKERS)
+            self.assertEqual(self.idle(app), note)
+        app.preview("one", "typed-secret", "Not a device")
+        self.sample.assert_not_called()
+
+    def test_a_failed_request_shows_and_logs_nothing_from_it(self):
+        app = self.app()
+        for failure, note in ((voice.PreviewProblem("No sample."), "No sample."),
+                              (RuntimeError("typed-secret"), "The sample could not be fetched.")):
+            self.sample.side_effect = failure
+            self.fetched(app)
+            self.assertEqual(self.idle(app), note)
+        self.assert_private(app)
+
+    def test_stopping_and_older_previews(self):
+        app = self.app()
+        number = self.fetched(app)
+        app.stop_preview()
+        app.preview_play(number, self.SAMPLES)
+        app.events.put(("preview", (number, "sample", (b"late", ""))))
+        app.poll()
+        self.assertEqual((app.state["preview"]["stage"], self.speakers.streams), ("idle", []))
+        self.speakers.hold.clear()
+        app.preview_play(self.fetched(app), self.SAMPLES)
+        first = app.player
+        app.preview_play(self.fetched(app), self.SAMPLES)  # A second preview stops the first
+        self.assertTrue(first.stop.is_set())
+        self.assertIs(app.player.previous, first.thread)
+        time.sleep(0.05)
+        self.assertEqual(len(self.speakers.streams), 1)  # The second waits for the first to close its stream
+        self.speakers.hold.set()
+        self.idle(app)
+        self.assertEqual(self.speakers.streams[0].calls, ["start", "abort", "close"])
+        self.assertEqual(bytes(self.speakers.streams[1].played), self.SAMPLES)
+
+    def playing(self, app):
+        self.speakers.hold.clear()
+        app.preview_play(self.fetched(app), self.SAMPLES)
+        return app.player
+
+    def test_a_call_a_message_or_a_reading_stops_it_and_waits_for_it(self):
+        app = self.app()
+        player = self.playing(app)
+        configs = []
+        app.run = configs.append
+        with patch.object(Engine, "run_after", autospec=True) as run_after:
+            app.start()
+            app.worker.join(3)
+        self.assertTrue(player.stop.is_set())
+        self.assertIs(run_after.call_args.args[1], player.thread)
+        app.preview("one", "typed-secret", SPEAKERS)
+        self.assertEqual(app.state["preview"]["stage"], "idle")  # Not during a call
+        self.speakers.hold.set()
+        player.thread.join(3)
+        app.worker = None
+        app.show(start_enabled=True)
+        player = self.playing(app)
+        app.agent = {"terminal": "t4", "name": "Lead"}
+        with patch("engine.Talk") as talk:
+            talk.return_value = Mock(phase="recording")
+            app.start_talk()
+        self.assertIs(talk.call_args.args[4], player.thread)
+        self.assertTrue(player.stop.is_set())
+        self.speakers.hold.set()
+        player.thread.join(3)
+        app.talk = None
+        player = self.playing(app)
+        with patch("engine.Reading") as reading:
+            app.waiting = "Hello."
+            app.read_next()
+        self.assertIs(reading.call_args.args[4], player.thread)
+        self.assertTrue(player.stop.is_set())
+        self.speakers.hold.set()
+
+    def test_closing_stops_it_and_waits_for_its_stream(self):
+        app = self.app()
+        player = self.playing(app)
+        self.assertFalse(app.close())
+        self.assertTrue(player.stop.is_set())
+        self.speakers.hold.set()
+        self.wait(app, app.close)
+        self.assertEqual(self.speakers.streams[0].calls[-1], "close")
 
 
 class WindowKeyTests(EngineTest):

@@ -10,6 +10,7 @@ import http.client
 import json
 import os
 import queue
+import re
 import threading
 import time
 import urllib.error
@@ -20,8 +21,9 @@ from diagnostics import LOG, failure_details, log_exception
 from memory import MemoryStore
 from settings import load_settings, save_settings
 from talk import GONE, SWITCHED, TURNED_OFF, Talk
-from voice import (SPEECH_MODEL, ConversationDisconnected, VoiceListError, VoiceSession,
-                   conversation_model, list_voices, session_error)
+from voice import (BLOCK, RATE, SPEECH_MODEL, TOOLS_SKIPPED, ConversationDisconnected, NoRedirects, PreviewProblem,
+                   VoiceListError, VoiceSession, conversation_model, list_voices, preview_sample, resolve_device,
+                   session_error)
 
 
 AGENT_POLL = 200  # Milliseconds between looks for a new agent reply
@@ -40,12 +42,22 @@ KEYS = {"openai": ("openai_key", "OPENAI_API_KEY", "OpenAI"),
 KEY_NOTES = {"saved": "Using the key saved here", "windows": "Using the key set in Windows", None: "No key yet"}
 OPENAI_MODELS_URL = "https://api.openai.com/v1/models"  # Listing models is free, so it tests a key
 KEY_TEST_TIMEOUT = 10  # Seconds
+CONVERSATION_LIMIT = 200  # Entries kept, in memory only
+NOT_AVAILABLE = "(words not available)"  # For a turn that was answered but never transcribed
+PREVIEW_LIMIT = 30 * RATE * 2  # Bytes of samples
+# How memory.py and voice.py start each notice that is a warning or failure, which names no fact.
+# Every other line reports a change and may quote one.
+MEMORY_WARNINGS = re.compile(
+    r"The memory file |The memory request was incomplete|Memory is full|Memory is over its limit|Memory is \d+% full"
+    r"|That contains a damaged|There was no fact|That is \d+ characters|That looks like it|That memory was not found|"
+    + re.escape(TOOLS_SKIPPED))
 
 
 class Reading:
     """Reads one agent reply aloud in its own thread. Its events reach the engine as ("reading", (self, event))."""
 
-    def __init__(self, text, config, events, voice):
+    def __init__(self, text, config, events, voice, previous=None):
+        self.previous = previous  # The thread of a stopped preview, which may still be closing its audio device
         self.text = text
         self.events = events
         self.voice = voice
@@ -67,10 +79,13 @@ class Reading:
 
     def run(self):
         try:
+            if self.previous is not None:
+                self.previous.join(CLOSE_TIMEOUT)
             asyncio.run(self.read())
         except Exception as error:
             log_exception("Agent reply", error)
             self.put(("status", "The agent's reply could not be read aloud. It is available as text."))
+            self.put(("phase", "problem"))
         finally:
             self.put(("ended", None))
 
@@ -93,6 +108,7 @@ class Reading:
                     output.result()
                 if self.speakers is False:
                     self.put(("status", "The speakers are unavailable. The agent's reply is available as text."))
+                    self.put(("phase", "problem"))
                     return
                 if self.speakers and speech is None:  # Nothing is sent, or charged, until it can be heard
                     speech = asyncio.create_task(self.session.speak(
@@ -108,14 +124,66 @@ class Reading:
             await asyncio.gather(*tasks, return_exceptions=True)
 
 
+class Preview:
+    """Plays a voice sample on the chosen speakers, in its own thread. It reports ("preview", (number, "ended", ...))."""
+
+    def __init__(self, number, samples, device, events, previous=None):
+        self.number = number
+        self.samples = samples  # Mono 16-bit at RATE
+        self.device = device  # (index, identity), as in Engine.outputs
+        self.events = events
+        self.previous = previous
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def run(self):
+        problem = ""
+        try:
+            if self.previous is not None:
+                self.previous.join(CLOSE_TIMEOUT)
+                if self.previous.is_alive():
+                    raise RuntimeError("The previous preview did not end")
+            if not self.stop.is_set():
+                self.play()
+        except Exception as error:  # Whatever a sound driver raises
+            LOG.warning("Voice preview could not play: %s", failure_details(error))
+            problem = "The selected speakers are unavailable or failed, so the preview did not play."
+        finally:
+            self.events.put(("preview", (self.number, "ended", problem)))
+
+    def play(self):
+        import sounddevice as sd
+
+        # Raises for a chosen device that is gone, so another is never used instead
+        stream = sd.RawOutputStream(device=resolve_device(sd, *self.device, "output"), samplerate=RATE, channels=1,
+                                    dtype="int16", blocksize=BLOCK)
+        try:
+            stream.start()
+            for start in range(0, len(self.samples), BLOCK * 2):
+                if self.stop.is_set():
+                    stream.abort()
+                    return
+                stream.write(self.samples[start:start + BLOCK * 2])
+            stream.stop()  # Plays what the driver still holds
+        finally:
+            stream.close()
+
+
 class Engine:
     def __init__(self, devices, host_apis, default_devices=None, open_settings=lambda: None,
                  bring_forward=lambda: None):
         self.open_settings = open_settings  # Shows the Settings, where a key is missing
         self.bring_forward = bring_forward  # Brings the window in front of other programs
         self.changed = lambda name, value: None
+        self.conversation_changed = lambda entry: None  # An entry that is new or has grown, or None after Clear
+        self.conversation = []  # What was said, newest last. Kept in memory only, never written or logged.
+        self.entry_number = 0
+        self.reply_entry = None  # The entry the assistant's reply is streaming into
         self.state = dict(
-            status="Ready to start", settings_status="", mic_status="Mic idle", speaker_status="Speaker idle",
+            status="Ready to start", phase="ready", unsent="", unsent_reason="", memory_changes="",
+            memory_warnings="", mic_lost=False, speaker_lost=False, agent_on=False, saved_keys={},
+            preview={"number": 0, "stage": "idle"}, preview_note="",
+            settings_status="", mic_status="Mic idle", speaker_status="Speaker idle",
             meter=0, reply="", voice="", voice_choice="", voice_options=[], voice_note="", memory_note="",
             spoken_voice="No audio played yet", model=conversation_model(), speech_model=SPEECH_MODEL,
             mic_name="", speaker_name="", agent_name="Off", talk_label="Talk to agent",
@@ -134,20 +202,27 @@ class Engine:
             self.saved = load_settings()  # As in the file. Ask key() which keys are in use.
         except (OSError, ValueError):
             self.saved = {}
-            self.show(status="Saved settings could not be loaded. Open Settings to set them again.")
+            self.show(status="Saved settings could not be loaded. Open Settings to set them again.", phase="problem")
         # The voice comes from Settings only, so a saved choice survives restarts
         self.saved["voice"] = self.saved.get("voice") or DEFAULT_VOICE
         self.voice_id = self.saved["voice"]
         self.show(voice=self.voice_id)
         self.voices = None  # Voice ID to name, once ElevenLabs has listed them
         self.voice_request = 0
-        self.key_test = 0  # The newest test of the keys; older results are ignored
+        self.key_tests = dict.fromkeys(KEYS, 0)  # The newest test of each key; older results are ignored
+        self.preview_number = 0  # The newest voice preview; anything from an older one is ignored
+        self.preview_device = None
+        self.preview_mp3 = b""  # Waiting for the window to decode it
+        self.player = None  # The newest Preview that played, whose thread may still be ending
+        self.call_failed = False
+        self.started_at = float("-inf")  # When the newest call started
         self.default_devices = default_devices or {}
         self.live_devices = {}  # What the current call is really using
         self.spoken_voice_id = None
         self.agent = None  # The Herdr agent whose replies are read aloud
         self.agent_reply = ""  # The last one shown, for Replay
         self.waiting = None  # The newest agent reply not read yet
+        self.replaying = False  # Whether it is one that was read before
         self.reading = None
         self.talk = None  # The message being recorded, turned into text or sent
         self.unsent = ""  # The words of the last message, if it wasn't sent
@@ -176,6 +251,40 @@ class Engine:
         """Everything a window shows, as plain data. It never holds a key."""
         return json.loads(json.dumps(self.state))
 
+    def add_entry(self, who, text, name=""):
+        """Add one thing that was said. who is "you", "assistant", "agent" or "divider"."""
+        self.entry_number += 1
+        entry = {"number": self.entry_number, "who": who, "name": name, "text": text}
+        self.conversation.append(entry)
+        del self.conversation[:-CONVERSATION_LIMIT]
+        self.conversation_changed(entry)
+        return entry
+
+    def add_reply_text(self, text):
+        if self.reply_entry is None:
+            self.reply_entry = self.add_entry("assistant", text)
+        else:
+            self.reply_entry["text"] += text
+            if any(entry is self.reply_entry for entry in self.conversation):  # Not pushed out by the limit
+                self.conversation_changed(self.reply_entry)
+
+    def clear_conversation(self):
+        self.conversation.clear()
+        self.reply_entry = None  # The rest of a reply that is streaming starts a new entry
+        self.unsent = self.unsent_reason = ""
+        self.show_unsent()
+        self.conversation_changed(None)
+
+    def show_unsent(self):
+        self.show(unsent=self.unsent, unsent_reason=self.unsent_reason)
+
+    def show_memory(self, note):
+        """Show a memory notice, keeping warnings apart from changes, which may quote what was said."""
+        lines = note.splitlines()
+        self.show(memory_note=note,
+                  memory_changes="\n".join(line for line in lines if not MEMORY_WARNINGS.match(line)),
+                  memory_warnings="\n".join(line for line in lines if MEMORY_WARNINGS.match(line)))
+
     def log_unavailable(self):
         self.show(settings_status="Could not write the local diagnostic log.")
 
@@ -195,20 +304,30 @@ class Engine:
     def key(self, service):
         return self.key_and_source(service)[0]
 
+    def key_after_save(self, service, typed):
+        """The key that would be in use after Save. None is an untouched field and "" removes the saved key."""
+        if typed is None:
+            return self.key(service)
+        return typed.strip() or self.windows_key(service)
+
     def show_keys(self):
         keys = {}
         for service in KEYS:
             source = self.key_and_source(service)[1]
             keys[service] = {"set": source is not None, "source": source, "note": KEY_NOTES[source]}
-        self.show(keys=keys)
+        self.show(keys=keys, saved_keys={service: bool(self.saved.get(KEYS[service][0], "").strip())
+                                         for service in KEYS})
 
-    def test_keys(self, openai_key, eleven_key):
-        """Check the keys as typed, without saving them. Each result arrives as an event."""
+    def test_keys(self, openai_key=None, eleven_key=None):
+        """Check the keys as typed, without saving them, leaving out one that is None.
+        Each result arrives as an event."""
         if self.close_by is not None:
             return
-        self.key_test += 1
         for service, typed, check in (("openai", openai_key, check_openai_key),
                                       ("eleven", eleven_key, check_eleven_key)):
+            if typed is None:
+                continue
+            self.key_tests[service] += 1
             key = typed.strip()
             if not key:
                 self.show_key_test(service, "No key entered.")
@@ -216,7 +335,7 @@ class Engine:
                 self.show_key_test(service, "The key contains invalid characters.")
             else:
                 self.show_key_test(service, "Testing…")
-                threading.Thread(target=self.run_key_test, args=(self.key_test, service, check, key),
+                threading.Thread(target=self.run_key_test, args=(self.key_tests[service], service, check, key),
                                  daemon=True).start()
 
     def run_key_test(self, test, service, check, key):
@@ -246,7 +365,7 @@ class Engine:
             options[selected] = (None, saved)
             self.show(settings_status=DEVICE_NOTICE, device_notice=DEVICE_NOTICE)
             if self.state["status"] == "Ready to start":
-                self.show(status=DEVICE_NOTICE)
+                self.show(status=DEVICE_NOTICE, phase="problem")
         self.show(**{f"{direction}_options": list(options), f"{direction}_selected": selected or "Windows default"})
         return options
 
@@ -287,8 +406,8 @@ class Engine:
         else:
             self.show_voice()
         self.show(settings_status="Settings saved. Voice applies to the next reply. Keys and devices apply to the next call.")
-        if self.worker is None and self.talk is None:
-            self.show(status="Settings saved")
+        if self.worker is None and self.talk is None and (self.reading is None or self.reading.stop.is_set()):
+            self.show(status="Settings saved", phase="ready")
         return True
 
     def current_voice(self):
@@ -386,6 +505,77 @@ class Engine:
         available = any(index is not None and known == identity for index, known in options.values())
         return identity[0] if available else f"{identity[0]} (unavailable)"
 
+    # Voice preview
+
+    def can_preview(self):
+        return self.worker is None and self.reading is None and self.talk is None and self.close_by is None
+
+    def preview(self, voice_id, key, output_label):
+        """Play ElevenLabs' sample of a voice on these speakers, saved or not. The window decodes the MP3."""
+        if not self.can_preview() or output_label not in self.outputs:
+            return
+        self.stop_preview()
+        self.preview_number += 1
+        number = self.preview_number
+        self.preview_device = self.outputs[output_label]
+        voice_id, key = voice_id.strip(), key.strip()
+        problem = ("Choose a voice to preview." if not voice_id else
+                   "No key entered." if not key else
+                   "The key contains invalid characters." if not (key.isascii() and key.isprintable()) else "")
+        if problem:
+            self.show_preview("idle", problem)
+            return
+        self.show_preview("loading")
+
+        def fetch():
+            try:
+                result = preview_sample(key, voice_id), ""
+            except PreviewProblem as error:
+                LOG.warning("Voice preview unavailable: %s", failure_details(error.__cause__ or error))
+                result = None, str(error)
+            except Exception as error:  # Its message could hold the key, so only the type is logged
+                LOG.warning("Voice preview failed: %s", failure_details(error))
+                result = None, "The sample could not be fetched."
+            self.events.put(("preview", (number, "sample", result)))
+
+        threading.Thread(target=fetch, daemon=True).start()
+
+    def show_preview(self, stage, note=""):
+        if stage != "sample":
+            self.preview_mp3 = b""
+        self.show(preview={"number": self.preview_number, "stage": stage}, preview_note=note)
+
+    def sample(self, number):
+        """The MP3 to decode, while the preview with this number waits for that."""
+        wanted = number == self.preview_number and self.state["preview"]["stage"] == "sample"
+        return self.preview_mp3 if wanted else b""
+
+    def preview_play(self, number, samples):
+        """Play the decoded sample: mono 16-bit at RATE, at most 30 seconds."""
+        if number != self.preview_number or self.state["preview"]["stage"] != "sample" or not self.can_preview():
+            return
+        if not samples or len(samples) % 2 or len(samples) > PREVIEW_LIMIT:
+            self.preview_failed(number)
+            return
+        self.player = Preview(number, bytes(samples), self.preview_device, self.events, self.preview_thread())
+        self.show_preview("playing")
+        self.player.thread.start()
+
+    def preview_failed(self, number):
+        if number == self.preview_number and self.state["preview"]["stage"] == "sample":
+            self.show_preview("idle", "The sample could not be read.")
+
+    def stop_preview(self):
+        if self.player is not None:
+            self.player.stop.set()
+        if self.state["preview"]["stage"] != "idle":
+            self.preview_number += 1  # So whatever is still on its way is ignored
+            self.show_preview("idle")
+
+    def preview_thread(self):
+        """The thread that may still have the speakers open for a preview, or None."""
+        return self.player.thread if self.player is not None and self.player.thread.is_alive() else None
+
     # Calls
 
     def start(self):
@@ -404,10 +594,19 @@ class Engine:
             input_identity=self.saved.get("input"), output_identity=self.saved.get("output"),
             memory=self.memory,
         )
-        previous = self.reading
+        previous = self.reading and self.reading.thread
         self.stop_reading()
+        self.stop_preview()
+        previous = previous or self.preview_thread()
         self.unsent = self.unsent_reason = ""
-        self.show(memory_note="", model=config["model"])
+        self.show_unsent()
+        self.show(memory_note="", memory_changes="", memory_warnings="", model=config["model"],
+                  status="Connecting…", phase="connecting")
+        self.call_failed = False
+        self.started_at = time.monotonic()
+        self.reply_entry = None
+        if self.conversation and self.conversation[-1]["who"] != "divider":
+            self.add_entry("divider", "New call")
         # Settings saved from here on apply to the next call, so hold what this one uses
         self.live_devices = {"input": self.state["mic_name"], "output": self.state["speaker_name"]}
         self.spoken_voice_id = None
@@ -422,8 +621,8 @@ class Engine:
         self.worker.start()
         self.show_talk()
 
-    def run_after(self, reading, config):
-        reading.thread.join(CLOSE_TIMEOUT)  # So two threads don't open and close audio devices at once
+    def run_after(self, previous, config):
+        previous.join(CLOSE_TIMEOUT)  # So two threads don't open and close audio devices at once
         self.run(config)
 
     def run(self, config):
@@ -461,28 +660,35 @@ class Engine:
         try:
             asyncio.run(call())
         except InvalidStatus as error:
+            self.call_failed = True
             log_exception("Call", error)
             LOG.warning("OpenAI connection rejected: %s", failure_details(error))
             self.events.put(("status", f"OpenAI refused the connection (HTTP {error.response.status_code}). Check your API credentials and model access."))
         except ConnectionClosedError as error:
+            self.call_failed = True
             log_exception("Call", error)
             LOG.warning("OpenAI connection closed: %s", failure_details(error))
             reason = error.rcvd.reason if error.rcvd else ""
             self.events.put(("status", session_error({"code": reason})))
         except ConversationDisconnected:
+            self.call_failed = True
             self.events.put(("status", "The conversation disconnected. Press Start to begin a fresh call."))
         except sd.PortAudioError:
+            self.call_failed = True
             LOG.warning("Selected audio devices could not be opened")
             self.events.put(("status", "Could not open the selected devices at 24 kHz. Try another device or Windows audio driver."))
         except RuntimeError as error:
+            self.call_failed = True
             log_exception("Call", error)
             LOG.warning("Call stopped with a runtime error: %s", failure_details(error))
             self.events.put(("status", str(error)))
         except (OSError, TimeoutError, WebSocketException) as error:
+            self.call_failed = True
             log_exception("Call", error)
             LOG.warning("Voice connection failed: %s", failure_details(error))
             self.events.put(("status", "Voice connection failed. Check the network and try again."))
         except Exception as error:
+            self.call_failed = True
             log_exception("Call", error)
             LOG.warning("Call ended unexpectedly: %s", failure_details(error))
             self.events.put(("status", "The call ended unexpectedly. Restart the call to retry."))
@@ -494,7 +700,7 @@ class Engine:
         if self.close_by is not None or not self.state["stop_enabled"]:
             return
         self.stop.set()
-        self.show(status="Stopping…")
+        self.show(status="Stopping…", phase="stopping")
 
     def interrupt(self):
         if self.close_by is not None or not self.state["interrupt_enabled"]:
@@ -502,7 +708,7 @@ class Engine:
         if self.worker is not None:
             self.commands.put(("interrupt", None))
         elif self.talk is not None:
-            self.cancel_talk("Canceled. Nothing was sent.")
+            self.cancel_talk("Canceled. Nothing was sent.", failed=False)
         elif self.reading is not None:
             self.stop_reading()
 
@@ -512,6 +718,7 @@ class Engine:
         if self.worker is not None:
             self.commands.put(("replay", None))
         elif self.agent_reply and self.talk is None and (self.reading is None or self.reading.stop.is_set()):
+            self.replaying = self.waiting is None  # Already in the conversation
             self.waiting = self.waiting or self.agent_reply
             self.read_next()
 
@@ -547,23 +754,29 @@ class Engine:
             self.show(settings_status="Enter your OpenAI API key and click Save settings.")
             self.open_settings()
             return
-        previous = self.reading
+        previous = self.reading and self.reading.thread
         self.stop_reading()
+        self.stop_preview()
+        previous = previous or self.preview_thread()
         self.unsent = self.unsent_reason = ""
-        self.talk = Talk(self.agent, key, self.saved.get("input"), self.events, previous and previous.thread)
-        self.show(status="Turning on the microphone…")
+        self.show_unsent()
+        self.talk = Talk(self.agent, key, self.saved.get("input"), self.events, previous)
+        self.show(status="Turning on the microphone…", phase="connecting")
         self.show_talk()
         self.talk.thread.start()
 
     def send_talk(self):
         if self.close_by is None and self.talk is not None:
             self.talk.finish()  # Does nothing unless it is recording
+            if self.talk.phase == "writing":
+                self.show(phase="sending")
             self.show_talk()
 
-    def cancel_talk(self, why):
+    def cancel_talk(self, why, failed=True):
         if self.talk.cancel():
-            self.show(status=why)
+            self.show(status=why, phase="problem" if failed else "ready")
             self.unsent_reason = why
+            self.show_unsent()
             self.show_talk()
             if self.talk.microphone_off.is_set():
                 self.end_talk()  # Or else once it is off
@@ -577,21 +790,24 @@ class Engine:
 
     def talk_event(self, name, value):
         if name == "listening" and self.talk.phase == "recording":
-            self.show(status=f"Listening to you for {self.talk.name}. Click Send when you are done.")
+            self.show(status=f"Listening to you for {self.talk.name}. Click Send when you are done.", phase="recording")
         elif name == "closed":
             self.show_microphone_off()
             if self.talk.phase == "writing":
-                self.show(status="Turning your words into text…")
+                self.show(status="Turning your words into text…", phase="sending")
         elif name == "sending":
-            self.show(status=f"Sending to {self.talk.name}…")
+            self.show(status=f"Sending to {self.talk.name}…", phase="sending")
         elif name == "ended":
             if value is not None:
                 status, words, sent = value
-                self.show(status=status)
+                self.show(status=status, phase="ready" if sent else "problem")
                 if words:
                     self.show(reply=f"You: {words}" if sent else words)
+                if words and sent:
+                    self.add_entry("you", words, self.talk.name)
                 if not sent:
                     self.unsent, self.unsent_reason, self.unsent_for = words, status, self.talk.terminal
+                    self.show_unsent()
             self.end_talk()
             return
         self.show_talk()
@@ -605,6 +821,7 @@ class Engine:
         self.read_next()
         if self.waiting is None and not self.unsent:
             self.unsent_reason = ""  # Only for a reply that would have replaced it at once
+            self.show_unsent()
 
     def show_talk(self):
         """Match the buttons to the message being recorded or sent, if any."""
@@ -646,6 +863,7 @@ class Engine:
                 self.stop_reading()
                 if agent is not None and agent["terminal"] != self.unsent_for:
                     self.unsent = self.unsent_reason = ""  # Not above another agent's replies
+                    self.show_unsent()
                 if agent is None and self.ended_agent == self.agent["terminal"]:
                     self.agent_left(AGENT_ENDED, GONE)
                 elif agent is None:
@@ -660,7 +878,8 @@ class Engine:
                 self.show(status="Agent voice is off, but this call is still on. Press Stop to end it.")
                 self.bring_forward()
             self.agent = agent
-            self.show(agent_name=f"{agent['name']} ({agent['terminal']})" if agent else "Off")
+            self.show(agent_name=f"{agent['name']} ({agent['terminal']})" if agent else "Off",
+                      agent_on=agent is not None)
             self.show_talk()
         recording_since = self.talk.started if self.talk is not None and self.talk.phase == "recording" else None
         for name in agent_voice.take_presses(agent["terminal"] if agent and self.close_by is None else None,
@@ -668,7 +887,7 @@ class Engine:
             self.press_from_herdr(name)
         reply = agent_voice.take_replies(agent and agent["terminal"])
         if agent is not None and reply is not None:
-            self.waiting = reply
+            self.waiting, self.replaying = reply, False
             self.read_next()
         try:
             agent_voice.publish_controls(self.button_states() if agent else None)
@@ -699,27 +918,33 @@ class Engine:
                 or self.close_by is not None):
             return
         self.agent_reply, self.waiting = self.waiting, None
+        if not self.replaying:
+            self.add_entry("agent", self.agent_reply, self.agent["name"] if self.agent else "Agent")
+        self.replaying = False
         # Words that weren't sent stay above it to copy, with the reason, since the status line moves on
         self.show(reply="\n\n".join(filter(None, [self.unsent_reason, self.unsent, self.agent_reply])))
         if not self.unsent:
             self.unsent_reason = ""
+        self.show_unsent()
         self.show_reading(False)
         text = agent_voice.speech_text(self.agent_reply)
         key = self.key("eleven")
         if not text:
-            self.show(status="The agent's reply has nothing to read aloud. It is available as text.")
+            self.show(status="The agent's reply has nothing to read aloud. It is available as text.", phase="ready")
             return
         if not key:
-            self.show(status="Add an ElevenLabs key in Settings to hear agent replies. The reply is available as text.")
+            self.show(status="Add an ElevenLabs key in Settings to hear agent replies. The reply is available as text.",
+                      phase="problem")
             return
         config = dict(
             input=None, eleven_key=key, openai_key=self.key("openai"), private=True,
             output=next((index for index, identity in self.outputs.values() if identity == self.saved.get("output")), None),
             output_identity=self.saved.get("output"),
         )
-        self.reading = Reading(text, config, self.events, self.current_voice)
+        self.stop_preview()
+        self.reading = Reading(text, config, self.events, self.current_voice, self.preview_thread())
         self.show_reading(True)
-        self.show(status="Reading the agent's reply…")
+        self.show(status="Reading the agent's reply…", phase="thinking")
         self.reading.thread.start()
 
     def stop_reading(self):
@@ -727,7 +952,7 @@ class Engine:
         if self.reading is not None and not self.reading.stop.is_set():
             self.reading.cut()
             self.show_reading(False)
-            self.show(status="Ready")
+            self.show(status="Ready", phase="ready")
 
     def show_reading(self, on):
         self.show(interrupt_enabled=on, replay_enabled=bool(self.agent_reply) and not on)
@@ -745,11 +970,14 @@ class Engine:
                 name, value = self.events.get_nowait()
             except queue.Empty:
                 break
-            if name == "reading":
+            from_reading = name == "reading"
+            if from_reading:
                 reading, (name, value) = value
                 if name == "ended":
                     if not reading.stop.is_set():
                         self.show_reading(False)
+                        if self.state["phase"] != "problem":
+                            self.show(phase="ready")
                     self.reading = None
                     self.read_next()
                     continue
@@ -764,18 +992,29 @@ class Engine:
                     continue
             if name == "status":
                 self.show(status=value)
+            elif name == "phase":
+                if not from_reading and self.worker is not None:
+                    if self.stop.is_set():
+                        continue  # The call stays "stopping" until it has ended
+                    value = "listening" if value == "ready" else value
+                self.show(phase=value)
+            elif name == "said":
+                self.add_entry("you", NOT_AVAILABLE if value is None else value)
             elif name == "reconnecting":
-                self.show(status="Connection dropped. Reconnecting…", mic_status="Mic idle",
+                self.show(status="Connection dropped. Reconnecting…", phase="reconnecting", mic_status="Mic idle",
+                          mic_lost=False, speaker_lost=False,
                           speaker_status="Speaker idle", reconnect_enabled=False, replay_enabled=False, meter=0)
             elif name == "microphone":
                 self.show(
                     mic_status="Mic active" if value else "Waiting for mic audio" if value is None else "Mic disconnected · retrying",
                     reconnect_enabled=self.talk is None,
                 )
+                self.show(mic_lost=value is False)
                 if not value:
                     self.show(meter=0)
             elif name == "speaker":
-                self.show(speaker_status="Speaker active" if value else "Speaker disconnected · retrying")
+                self.show(speaker_status="Speaker active" if value else "Speaker disconnected · retrying",
+                          speaker_lost=not value)
             elif name == "reply_complete":
                 self.show(replay_enabled=True)
             elif name == "spoken_voice":
@@ -785,7 +1024,7 @@ class Engine:
                 self.voices_loaded(*value)
             elif name == "key_test":
                 test, service, result = value
-                if test == self.key_test:
+                if test == self.key_tests[service]:
                     self.show_key_test(service, result)
             elif name == "device":
                 direction, label = value
@@ -797,27 +1036,46 @@ class Engine:
                 if value and self.talk is not None:
                     self.agent_left(AGENT_ENDED, GONE)
                 elif value and self.worker is None and self.state["status"] != AGENT_ENDED:  # Which says more
-                    self.show(status="The agent is no longer running, so its voice is off.")
+                    self.show(status="The agent is no longer running, so its voice is off.", phase="ready")
             elif name == "memory":
-                self.show(memory_note=value)
+                self.show_memory(value)
+            elif name == "preview":
+                self.preview_event(*value)
             elif name == "meter":
                 self.show(meter=value)
             elif name == "reply_start":
+                self.reply_entry = None
                 self.show(replay_enabled=False, reply="")
             elif name == "text":
                 self.state["reply"] += value
                 self.changed("reply_append", value)
+                self.add_reply_text(value)
             elif name == "ended":
                 self.worker = None
                 self.live_devices = {}
                 self.show_devices()
                 self.show(start_enabled=True, stop_enabled=False, interrupt_enabled=False,
                           replay_enabled=bool(self.agent_reply), reconnect_enabled=False,
-                          mic_status="Mic idle", speaker_status="Speaker idle", meter=0)
+                          mic_status="Mic idle", speaker_status="Speaker idle", meter=0,
+                          mic_lost=False, speaker_lost=False,
+                          phase="problem" if self.call_failed and not self.stop.is_set() else "ready")
                 self.show_talk()
                 if self.stop.is_set():
                     self.show(status="Call ended")
                 self.read_next()
+
+    def preview_event(self, number, kind, value):
+        if number != self.preview_number:
+            return
+        if kind == "ended":
+            self.show_preview("idle", value)
+            return
+        mp3, problem = value
+        if problem:
+            self.show_preview("idle", problem)
+        else:
+            self.preview_mp3 = mp3
+            self.show_preview("sample")
 
     def close(self):
         """Stop everything. Returns False while something is still ending, so call again shortly."""
@@ -827,16 +1085,16 @@ class Engine:
         if self.talk is not None:
             self.talk.cancel()
         self.stop_reading()
+        self.stop_preview()
         if self.worker is not None:
-            self.show(status="Stopping…")
+            self.show(status="Stopping…", phase="stopping")
             return False
-        return not (time.monotonic() < self.close_by and (
-            self.reading is not None or self.talk is not None and not self.talk.microphone_off.is_set()))
-
-
-class NoRedirects(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None  # The redirect is then an error, and the key goes nowhere else
+        ending = time.monotonic() < self.close_by and (
+            self.reading is not None or self.preview_thread() is not None
+            or self.talk is not None and not self.talk.microphone_off.is_set())
+        if ending:
+            self.show(phase="stopping")
+        return not ending
 
 
 def check_openai_key(key):
@@ -855,7 +1113,8 @@ def check_openai_key(key):
     if status != 200:
         LOG.warning("Key test refused: service=openai http=%s", status)
     return {200: "The key works.", 401: "The key was refused.",
-            403: "The key is valid but may lack permissions, so try a call."}.get(
+            403: "The key is accepted, but it can't list models, which restricted keys often can't. "
+                 "Start a call to be sure."}.get(
         status, f"Unexpected answer (HTTP {status}). Try again later.")
 
 

@@ -4,6 +4,7 @@ import asyncio
 import base64
 import contextlib
 import http.client
+import ipaddress
 import json
 import os
 import queue
@@ -11,7 +12,7 @@ import re
 import threading
 import time
 import urllib.error
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 import urllib.request
 
 from diagnostics import LOG, failure_details, redact
@@ -31,6 +32,10 @@ BACKCHANNELS = {"mm", "mhm", "mm hmm", "uh huh"}
 NOISE_CAPTIONS = {"[noise]", "[background noise]", "[music]", "[silence]", "[cough]", "[coughing]"}
 SPEECH_MODEL = "eleven_v4_turbo"
 VOICES_URL = "https://api.elevenlabs.io/v2/voices"
+VOICE_URL = "https://api.elevenlabs.io/v1/voices"  # Followed by a voice ID, for its free sample
+PREVIEW_TIMEOUT = 10  # Seconds for each of the two preview requests
+VOICE_DETAILS_LIMIT = 1_000_000  # Bytes
+SAMPLE_LIMIT = 5_000_000  # Bytes
 INSTRUCTIONS = (
     "Have a natural spoken conversation. Be concise and warm. "
     "Your words are read aloud, so write the way a calm, unhurried person talks: "
@@ -201,6 +206,78 @@ def voice_list_refusal(error):
     return f"ElevenLabs could not list voices (HTTP {error.code}). Try Refresh."
 
 
+class PreviewProblem(RuntimeError):
+    """There is no sample to play. The message is safe to display."""
+
+
+class NoRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None  # The redirect is then an error, and the key goes nowhere else
+
+
+def preview_sample(key, voice_id, open_url=None):
+    """Return the MP3 sample ElevenLabs keeps for a voice. Nothing is generated. Blocks, so call it off the main thread."""
+    open_url = open_url or urllib.request.build_opener(NoRedirects).open
+    if voice_id in (".", ".."):
+        raise PreviewProblem("ElevenLabs does not know this voice ID.")
+    request = urllib.request.Request(f"{VOICE_URL}/{quote(voice_id, safe='')}")
+    request.add_unredirected_header("xi-api-key", key)
+    try:
+        details = read_limited(open_url, request, VOICE_DETAILS_LIMIT)
+        address = json.loads(details).get("preview_url")
+        if not address:
+            raise PreviewProblem("ElevenLabs has no sample for this voice.")
+        if not sample_address_allowed(address):
+            raise PreviewProblem("The sample for this voice could not be read.")
+        # Without the key: the sample is on another server
+        return read_limited(open_url, urllib.request.Request(address), SAMPLE_LIMIT)
+    except urllib.error.HTTPError as error:
+        with error:
+            raise PreviewProblem(preview_refusal(error.code)) from error
+    except (OSError, http.client.HTTPException) as error:
+        raise PreviewProblem("Could not fetch the sample from ElevenLabs. Check the network and try again.") from error
+    except (AttributeError, TypeError, ValueError) as error:
+        raise PreviewProblem("The sample for this voice could not be read.") from error
+
+
+def read_limited(open_url, request, limit):
+    """Read an answer, counting what arrives, because Content-Length can be wrong or missing."""
+    deadline = time.monotonic() + PREVIEW_TIMEOUT
+    body = bytearray()
+    with open_url(request, timeout=PREVIEW_TIMEOUT) as response:
+        while piece := response.read1(65536):
+            body.extend(piece)
+            if len(body) > limit:
+                raise PreviewProblem("The sample for this voice is too large to play.")
+            if time.monotonic() > deadline:
+                raise TimeoutError
+    return bytes(body)
+
+
+def sample_address_allowed(address):
+    """Only https on the usual port and a public-looking host name, never an IP address or this computer."""
+    if not isinstance(address, str):
+        return False
+    parts = urlsplit(address)
+    host = (parts.hostname or "").rstrip(".")
+    if parts.scheme != "https" or parts.port not in (None, 443) or parts.username is not None:
+        return False
+    with contextlib.suppress(ValueError):
+        ipaddress.ip_address(host)
+        return False
+    last = host.rpartition(".")[2]
+    # A name ending in a number, such as 127.1, is read as an address
+    return "." in host and last != "localhost" and not re.fullmatch(r"\d+|0x[0-9a-f]*", last)
+
+
+def preview_refusal(status):
+    if status in (401, 403):
+        return "ElevenLabs did not accept the key for this sample. Check the key and its Voices (Read) permission."
+    if status in (400, 404, 422):
+        return "ElevenLabs does not know this voice ID."
+    return f"ElevenLabs could not send the sample (HTTP {status}). Try again."
+
+
 class EnhancedAudioBuffer:
     """Enhanced audio buffer with better streaming and interruption handling."""
 
@@ -297,8 +374,23 @@ class VoiceSession:
         self.audio_chunks = []  # Track audio chunks for better interruption handling
         self.response_segments = []  # Track response segments
 
+        self.spoken_order = []  # Turns in the order they were spoken, until their words are passed on
+        self.heard = {}  # The words of accepted turns that wait for an earlier one
+
     def emit(self, name, value=None):
         self.events.put((name, value))
+
+    def report(self, phase, status):
+        """Say what the session is doing, both as a sentence and as one of the window's phases."""
+        self.emit("status", status)
+        self.emit("phase", phase)
+
+    def emit_heard(self, everything=False):
+        """Pass on the user's words in the order spoken, holding any behind a turn still being transcribed."""
+        while self.spoken_order and (everything or self.spoken_order[0] not in self.pending_turns):
+            item = self.spoken_order.pop(0)
+            if item in self.heard:
+                self.emit("said", self.heard.pop(item))
 
     def capture(self, data):
         if self.stop.is_set():
@@ -322,7 +414,7 @@ class VoiceSession:
         from websockets.asyncio.client import connect
 
         loop = asyncio.get_running_loop()
-        self.emit("status", "Connecting to OpenAI…")
+        self.report("reconnecting" if self.config.get("reconnected") else "connecting", "Connecting to OpenAI…")
         memory, notice = await self.in_memory_order(describe_memory, self.config["memory"])
         self.instructions = f"{INSTRUCTIONS}\n\n{memory}"
         if notice:
@@ -368,7 +460,7 @@ class VoiceSession:
                 outdata[:] = self.playback.read(frames * 2)
 
             LOG.info("Conversation connected")
-            self.emit("status", "Connected · fresh conversation" if self.config.get("reconnected") else "Connected")
+            self.report("listening", "Connected · fresh conversation" if self.config.get("reconnected") else "Connected")
             if self.completed_reply:
                 self.emit("reply_complete")
             tasks = [
@@ -384,6 +476,7 @@ class VoiceSession:
             finally:
                 for task in tasks:
                     task.cancel()
+                self.emit_heard(everything=True)
                 synthesis = self.synthesis
                 self.cut("shutdown")
                 await asyncio.gather(*tasks, *([synthesis] if synthesis else []), return_exceptions=True)
@@ -563,7 +656,7 @@ class VoiceSession:
                         self.turn_hold = None
                         self.accepted_turn = False
                     await self.cancel_reply(send)
-                    self.emit("status", "Ready")
+                    self.report("ready", "Ready")
         finally:
             close_microphone()
 
@@ -596,27 +689,32 @@ class VoiceSession:
                 self.refusals = 0
                 await self.cancel_reply(send)
             self.accepted_turn = True
+            self.heard[item_id] = transcript.strip() if transcript and transcript.strip() else None
         await self.finish_pending_turn(send)
 
     async def finish_pending_turn(self, send):
+        self.emit_heard()  # Before any reply to them is asked for
         if self.pending_turns or self.listening:
             return
         self.playback.set_paused(False)
         if not self.accepted_turn:
-            self.emit("status", "Speaking" if self.reply_in_progress() else "Ready")
+            if self.reply_in_progress():
+                self.report("speaking", "Speaking")
+            else:
+                self.report("ready", "Ready")
             return
         if self.response_id or self.requests:
             # Already cancelled. Let it end first, so any tool results reach OpenAI before this turn's reply starts
             if self.turn_hold is None:
                 self.turn_hold = time.monotonic() + CANCEL_TIMEOUT
             if time.monotonic() < self.turn_hold:
-                self.emit("status", "Thinking")
+                self.report("thinking", "Thinking")
                 return
         self.turn_hold = None
         self.accepted_turn = False
         self.follow_up = False  # The reply to this turn will see any tool results
         self.tool_rounds = 0
-        self.emit("status", "Thinking")
+        self.report("thinking", "Thinking")
         if self.interrupted_audio:
             await self.request_reply(send, response={
                 "instructions": self.instructions + "\nThe previous spoken reply was interrupted. "
@@ -659,9 +757,9 @@ class VoiceSession:
                 self.accepted_turn = True
                 self.turn_hold = time.monotonic() + CANCEL_TIMEOUT
             elif code == "rate_limit_exceeded":
-                self.emit("status", "OpenAI is limiting requests. Wait a moment, then say that again.")
+                self.report("problem", "OpenAI is limiting requests. Wait a moment, then say that again.")
             else:
-                self.emit("status", "OpenAI refused the reply. Please say that again.")
+                self.report("problem", "OpenAI refused the reply. Please say that again.")
             return True
 
     async def cancel_reply(self, send):
@@ -689,11 +787,12 @@ class VoiceSession:
             if kind == "input_audio_buffer.speech_started":
                 self.listening = True
                 self.speech_item = event["item_id"]
+                self.spoken_order.append(self.speech_item)
                 self.pending_turns[self.speech_item] = (
                     self.reply_in_progress(), time.monotonic() + OPEN_TURN_TIMEOUT,
                 )
                 self.playback.set_paused(True)
-                self.emit("status", "Listening")
+                self.report("listening", "Listening")
             elif kind == "input_audio_buffer.speech_stopped":
                 self.listening = False
                 self.speech_item = None
@@ -758,7 +857,7 @@ class VoiceSession:
                         and error.get("code") != "response_cancel_not_active"):
                     LOG.warning("OpenAI sent a session error (type=%s code=%s)",
                                 error.get("type"), error.get("code"))
-                    self.emit("status", "OpenAI reported a voice session error.")
+                    self.report("problem", "OpenAI reported a voice session error.")
         if not self.stop.is_set():
             raise ConversationDisconnected()
 
@@ -784,7 +883,7 @@ class VoiceSession:
                 self.emit("memory", TOOLS_SKIPPED)
             self.cut("incomplete reply")
             LOG.warning("OpenAI reply did not complete")
-            self.emit("status", "OpenAI did not complete the reply.")
+            self.report("problem", "OpenAI did not complete the reply.")
             return
         # "Commentary" is a remark such as "one moment", so with nothing else the answer is still to come
         messages = [item for item in response.get("output") or [] if item.get("type") == "message"]
@@ -803,7 +902,7 @@ class VoiceSession:
                 self.follow_up = True
             else:
                 LOG.warning("OpenAI gave no answer")
-                self.emit("status", "OpenAI did not give an answer. Please say that again.")
+                self.report("problem", "OpenAI did not give an answer. Please say that again.")
 
     async def run_tools(self, calls, answered, send):
         """Run a finished reply's tool calls. The lock keeps a new turn from starting before their results."""
@@ -860,7 +959,7 @@ class VoiceSession:
             return
         self.follow_up = False
         self.tool_rounds += 1
-        self.emit("status", "Thinking")
+        self.report("thinking", "Thinking")
         if self.tool_rounds >= MAX_TOOL_ROUNDS:
             await self.request_reply(send, response={"tool_choice": "none"})
         else:
@@ -899,7 +998,7 @@ class VoiceSession:
                     while self.playback.pending(generation):
                         await asyncio.sleep(0.02)
                 if generation == self.playback.generation and self.response_id is None:
-                    self.emit("status", "Ready")
+                    self.report("ready", "Ready")
         except (OSError, TimeoutError, WebSocketException, ExceptionGroup) as error:
             LOG.warning("ElevenLabs %s failed after %.2f s: %s",
                         phase, time.monotonic() - started_at, failure_details(error))
@@ -938,8 +1037,8 @@ class VoiceSession:
             
             if generation == self.playback.generation:
                 self.playback.cut()
-                self.emit("status", f"ElevenLabs speech failed ({unread_code or speech_failure(error)[1]}). "
-                                    "The reply is available as text.")
+                self.report("problem", f"ElevenLabs speech failed ({unread_code or speech_failure(error)[1]}). "
+                                       "The reply is available as text.")
         finally:
             LOG.info("Speech finished: chars=%d audio_bytes=%d cut=%s", stats["chars"], stats["bytes"],
                      "yes" if generation != self.playback.generation else "no")
@@ -977,11 +1076,11 @@ class VoiceSession:
                         LOG.info("First reply audio queued")
                         timing = "" if user_stopped is None else f" · {time.monotonic() - user_stopped:.2f} s to audio"
                         self.emit("spoken_voice", voice)
-                        self.emit("status", "Speaking" + timing)
+                        self.report("speaking", "Speaking" + timing)
                 if event.get("is_final"):
                     if not started:
                         LOG.warning("ElevenLabs finalized without audio")
-                        self.emit("status", "ElevenLabs returned no audio. The reply is available as text.")
+                        self.report("problem", "ElevenLabs returned no audio. The reply is available as text.")
                     return
 
 

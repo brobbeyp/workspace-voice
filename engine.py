@@ -30,6 +30,7 @@ AGENT_POLL = 200  # Milliseconds between looks for a new agent reply
 AGENT_CHECK = 10  # Seconds between checks that the agent is still there
 SPEAKER_TAIL = 0.5  # Seconds the speakers stay open to play what the sound driver still holds
 DOUBLE_CLICK = 0.5  # Seconds after a message ends in which a click on Talk is still meant for Send
+SLOW_SEND = 3  # Seconds before the window says why a message may still be waiting
 CLOSE_TIMEOUT = 3  # Longest the window or a new call waits for a cut reading to end
 
 AGENT_ENDED = "The agent is no longer running, so nothing was sent."
@@ -229,6 +230,7 @@ class Engine:
         self.unsent_reason = ""
         self.unsent_for = None  # The terminal they were meant for
         self.talk_ended = float("-inf")
+        self.sending_since = None  # When the message now being sent was handed to Herdr
         self.next_check = 0.0
         self.checking = False
         self.ended_agent = None  # The terminal whose voice goes off because its agent ended
@@ -796,6 +798,7 @@ class Engine:
             if self.talk.phase == "writing":
                 self.show(status="Turning your words into text…", phase="sending")
         elif name == "sending":
+            self.sending_since = time.monotonic()
             self.show(status=f"Sending to {self.talk.name}…", phase="sending")
         elif name == "ended":
             if value is not None:
@@ -812,8 +815,14 @@ class Engine:
             return
         self.show_talk()
 
+    def explain_slow_send(self):
+        """Herdr holds a message for up to a minute while the agent's box has unfinished text."""
+        if self.sending_since is not None and time.monotonic() - self.sending_since >= SLOW_SEND:
+            self.sending_since = None
+            self.show(status=f"Still sending. If you have unfinished text in {self.talk.name}'s box, send or clear it.")
+
     def end_talk(self):
-        self.talk = None
+        self.talk = self.sending_since = None
         self.talk_ended = time.monotonic()
         self.show_microphone_off()
         self.show(start_enabled=True, interrupt_enabled=False, replay_enabled=bool(self.agent_reply))
@@ -965,6 +974,7 @@ class Engine:
 
     def poll(self):
         """Handle what the background threads reported. The window calls this every 30 milliseconds."""
+        self.explain_slow_send()
         for _ in range(200):
             try:
                 name, value = self.events.get_nowait()

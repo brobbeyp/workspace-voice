@@ -63,7 +63,7 @@ Click the microphone button on that agent's pane, or **Talk to agent** in the ap
 - If your words could not be sent, they stay in the window to copy, and the status line says why. If it says they may or may not have arrived, or may not have been submitted, look at the agent's pane before sending them again.
 - After 5 minutes the microphone turns off. The words are shown in the app but not sent.
 - Marks that agents read as commands (`/ ! # @ $`) are removed from the start of a message, so you can't run a command by voice.
-- If you have an unfinished message typed in the agent's pane, Herdr waits up to a minute for you to finish it before typing yours.
+- If you have an unfinished message typed in the agent's pane, Herdr waits up to a minute for you to finish it before typing yours. After a few seconds the app says so. If it's still there after the minute, your words are added to it and both are submitted.
 - Talking and calls can't overlap. Agent replies that arrive while you talk wait until your message is sent, canceled or failed.
 
 Each agent runs [`herdr/speak.ps1`](../herdr/speak.ps1) from a hook when it finishes a reply. The hook must be set up once in that agent's own settings:

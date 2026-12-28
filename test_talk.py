@@ -204,6 +204,20 @@ for name in dir(test_agent_voice.WindowTests):
 
 
 class SendingTests(TalkWindowTest):
+    def test_a_slow_send_explains_the_wait_and_then_says_sent(self):
+        self.sending.clear()
+        self.start_talking()
+        with patch("engine.SLOW_SEND", 0.3):
+            self.app.talk_button.invoke()
+            self.wait(lambda: self.app.status.get() == "Sending to Lead…")
+            self.wait(lambda: self.app.status.get() == "Still sending. If you have unfinished text in Lead's box, "
+                                                       "send or clear it.")
+            self.assertEqual(self.app.engine.state["phase"], "sending")
+            self.sending.set()
+            self.over()
+        self.assertEqual(self.app.status.get(), "Sent to Lead. Waiting for its reply…")
+        self.assertEqual(len(self.sends), 1)
+
     def test_words_reach_the_agent_once(self):
         self.app.engine.saved["input"] = None
         self.start_talking()

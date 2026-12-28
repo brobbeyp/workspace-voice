@@ -6,7 +6,7 @@ I plan software by talking. Workspace Voice lets me click one button, describe w
 
 *Sample conversation.*
 
-> **Work in progress.** I use this on my own Windows 11 computer. It has automated tests, but it isn't a finished product, and a security review is still to come.
+> **Work in progress.** I use this on my own Windows 11 computer. It has automated tests, and AI agents have reviewed its security, but no outside expert has, and it isn't a finished product.
 
 ## Why I built it
 

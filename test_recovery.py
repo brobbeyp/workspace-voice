@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import contextlib
 import gc
 import io
 import json
@@ -250,6 +251,25 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertCountEqual(closed, ["input", "output"])
 
 
+@contextlib.asynccontextmanager
+async def redirecting_server():
+    """A local server that redirects to a second one. Yields its port and the connections the second one got."""
+    reached = []
+
+    async def target(reader, writer):
+        reached.append(writer.get_extra_info("peername"))
+        writer.close()
+
+    async with await asyncio.start_server(target, "127.0.0.1", 0) as elsewhere:
+        def redirect(connection, request):
+            response = connection.respond(302, "")
+            response.headers["Location"] = f"ws://127.0.0.1:{elsewhere.sockets[0].getsockname()[1]}"
+            return response
+
+        async with serve(None, "127.0.0.1", 0, process_request=redirect) as server:
+            yield server.sockets[0].getsockname()[1], reached
+
+
 class SpeechFailureTests(unittest.IsolatedAsyncioTestCase):
     """The real speech code and websockets library against a stand-in for ElevenLabs on this computer."""
 
@@ -300,6 +320,13 @@ class SpeechFailureTests(unittest.IsolatedAsyncioTestCase):
     async def test_rejected_connection_shows_http_status(self):
         shown = await self.speak_to(None, lambda connection, request: connection.respond(401, "Private reason"))
         self.assertEqual(shown, self.failed("HTTP 401"))
+
+    async def test_redirect_is_refused_and_nothing_reaches_its_target(self):
+        async with redirecting_server() as (port, reached):
+            with patch("websockets.asyncio.client.connect",
+                       lambda url, **options: connect(f"ws://127.0.0.1:{port}", proxy=None, **options)):
+                self.assertEqual(await self.speak(), self.failed("HTTP 302"))
+        self.assertEqual(reached, [])
 
     async def test_closed_socket_shows_close_code_and_cuts_playback(self):
         async def reply(socket):
@@ -457,6 +484,27 @@ def fake_audio(fail_default=False):
         return {"name": "Default mic" if index is None else f"Mic {index}"}
 
     return SimpleNamespace(RawInputStream=open_stream, PortAudioError=PortAudioError, query_devices=query_devices)
+
+
+class CallRedirectTests(unittest.IsolatedAsyncioTestCase):
+    async def test_redirect_is_refused_and_nothing_reaches_its_target(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        app = SimpleNamespace(stop=threading.Event(), events=queue.SimpleQueue(), commands=queue.SimpleQueue(),
+                              current_voice=lambda: "test")
+        config = {"model": "test", "openai_key": "fake", "memory": MemoryStore(Path(folder.name) / "memories.md")}
+        async with redirecting_server() as (port, reached):
+            with patch("websockets.asyncio.client.connect",
+                       lambda url, **options: connect(f"ws://127.0.0.1:{port}", proxy=None, **options)):
+                await asyncio.wait_for(asyncio.to_thread(Engine.run, app, config), 15)
+        shown = []
+        while not app.events.empty():
+            shown.append(app.events.get_nowait())
+        self.assertEqual(reached, [])
+        self.assertEqual(shown[-2:], [
+            ("status", "OpenAI refused the connection (HTTP 302). Check your API credentials and model access."),
+            ("ended", None),
+        ])
 
 
 class ReconnectTests(unittest.TestCase):

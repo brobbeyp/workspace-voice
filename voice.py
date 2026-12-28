@@ -167,6 +167,15 @@ def open_without_redirects(request, timeout):
     return urllib.request.build_opener(NoRedirects).open(request, timeout=timeout)
 
 
+def connect_without_redirects(url, **options):
+    from websockets.asyncio.client import connect  # Here, so app.py can report a missing package
+
+    attempt = connect(url, **options)
+    # websockets follows redirects, which would send the key and the conversation to another server
+    attempt.process_redirect = lambda error: error
+    return attempt
+
+
 class AnswerTooLarge(ValueError):
     """An answer was larger than the app reads."""
 
@@ -439,7 +448,6 @@ class VoiceSession:
 
     async def run(self):
         import sounddevice as sd
-        from websockets.asyncio.client import connect
 
         loop = asyncio.get_running_loop()
         self.report("reconnecting" if self.config.get("reconnected") else "connecting", "Connecting to OpenAI…")
@@ -449,7 +457,7 @@ class VoiceSession:
             # After a reconnect, keep showing what was just saved
             self.emit("memory", "\n".join(filter(None, [self.config.get("memory_notice"), notice])))
         url = "wss://api.openai.com/v1/realtime?" + urlencode({"model": self.config["model"]})
-        async with connect(url, additional_headers={
+        async with connect_without_redirects(url, additional_headers={
             "Authorization": "Bearer " + self.config["openai_key"],
         }, open_timeout=10, close_timeout=2, max_size=2**22) as socket:
             async def send(kind, **payload):
@@ -1001,7 +1009,6 @@ class VoiceSession:
             await self.request_reply(send)
 
     async def speak(self, text, voice, generation, user_stopped):
-        from websockets.asyncio.client import connect
         from websockets.exceptions import ConnectionClosed, WebSocketException
 
         query = urlencode({"model_id": SPEECH_MODEL, "output_format": "pcm_24000"})
@@ -1014,7 +1021,7 @@ class VoiceSession:
         try:
             # Audio arrives much faster than it plays. A bounded queue stops the socket being
             # read, so keepalive replies are missed and long replies drop. Buffer them all.
-            async with connect(url, open_timeout=8, close_timeout=1, max_queue=None) as socket:
+            async with connect_without_redirects(url, open_timeout=8, close_timeout=1, max_queue=None) as socket:
                 phase = "initialize"
                 await socket.send(json.dumps({"voices": [voice], "voice_settings": VOICE_SETTINGS,
                                               "xi_api_key": self.config["eleven_key"]}))

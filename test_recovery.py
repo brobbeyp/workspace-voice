@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import settings
+import voice
 from classic import App
 from engine import Engine, label_voices
 from memory import MEMORY_TOOLS, MemoryStore
@@ -343,6 +344,29 @@ class SpeechFailureTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(event=event):
                 self.assertEqual(await self.speak_to(reply), self.failed(detail))
 
+    async def test_an_error_events_text_is_not_logged(self):
+        async def reply(socket):
+            await socket.send(json.dumps({"error": f"Marker phrase {self.KEY}", "message": f"Marker phrase {self.KEY}",
+                                          "code": 1008}))
+
+        with self.assertLogs("workspace_voice") as log:
+            self.assertEqual(await self.speak_to(reply), self.failed("error code 1008"))
+        logged = " ".join(log.output)
+        self.assertIn("error code 1008", logged)
+        self.assertNotIn("Marker", logged)
+        self.assertNotIn(self.KEY, logged)
+
+    async def test_a_close_reason_is_not_logged(self):
+        async def reply(socket):
+            await socket.close(1008, f"Marker phrase {self.KEY}")
+
+        with self.assertLogs("workspace_voice") as log:
+            self.assertEqual(await self.speak_to(reply), self.failed("close code 1008"))
+        logged = " ".join(log.output)
+        self.assertIn("close=1008", logged)
+        self.assertNotIn("Marker", logged)
+        self.assertNotIn(self.KEY, logged)
+
     async def test_error_event_behind_unplayed_audio_is_found_when_sending_fails(self):
         phrase = "Private words that are long enough to send. "
         audio = {"audio": base64.b64encode(bytes(RATE * 2 * 4)).decode()}  # 4 s, more than playback holds
@@ -398,6 +422,26 @@ class SpeechFailureTests(unittest.IsolatedAsyncioTestCase):
             await socket.close(1008)
 
         self.assertEqual(await self.speak_to(reply), [])
+
+
+class OpenAILogTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_codes_that_are_no_text_or_key_are_logged(self):
+        keys = {"openai_key": "openai_key_1", "eleven_key": "abc123key"}
+        for value, shown in (("server_error", "server_error"), ("Marker phrase", ""), ("bad_abc123key", ""),
+                             ("openai_key_1", ""), ("sk-another", ""), ({"Marker": 1}, ""), (None, "")):
+            session = VoiceSession(keys, queue.SimpleQueue(), threading.Event(), queue.SimpleQueue(), lambda: "test")
+            session.stop.set()  # So the end of the messages is not a lost connection
+            error = {"type": value, "code": value, "message": "Marker phrase"}
+
+            async def messages():
+                yield json.dumps({"type": "error", "error": error})
+
+            session.requests = {"reply-1": True}
+            with self.subTest(value=value), self.assertLogs("workspace_voice") as log:
+                await session.reply_refused({**error, "event_id": "reply-1"}, AsyncMock())
+                await session.receive(messages(), AsyncMock())
+            self.assertEqual([line.partition("OpenAI ")[2] for line in log.output], [
+                f"refused a reply (type={shown} code={shown})", f"sent a session error (type={shown} code={shown})"])
 
 
 def fake_audio(fail_default=False):
@@ -518,6 +562,40 @@ class VoiceListTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(VoiceListError):
                 list_voices(key, open_url)
             self.assertEqual(requests, [])
+
+    def test_an_oversized_page_is_refused_without_reading_it_all(self):
+        page = io.BytesIO(b" " * (3 * voice.VOICE_PAGE_LIMIT))
+        read = []
+        page.close = lambda: read.append(page.tell())
+        with self.assertRaisesRegex(VoiceListError, "could not read"):
+            list_voices("fake-key", lambda request, timeout: page)
+        self.assertLessEqual(read[0], voice.VOICE_PAGE_LIMIT + 65536)
+
+    def test_endless_paging_stops(self):
+        endless = [{"voices": [], "has_more": True, "next_page_token": str(number)} for number in range(60)]
+        open_url, requests = pages(*endless)
+        with self.assertRaisesRegex(VoiceListError, "could not read"):
+            list_voices("fake-key", open_url)
+        self.assertEqual(len(requests), 50)
+        endless[49]["has_more"] = False
+        self.assertEqual(list_voices("fake-key", pages(*endless)[0]), [])
+
+    def test_a_voice_id_that_is_not_text_is_unreadable(self):
+        for voice_id in (7, None, ["a"]):
+            page = {"voices": [{"voice_id": voice_id, "name": "Ann"}], "has_more": False}
+            with self.subTest(voice_id=voice_id), self.assertRaisesRegex(VoiceListError, "could not read"):
+                list_voices("fake-key", pages(page)[0])
+
+    def test_only_a_refused_keys_answer_is_read_and_only_its_start(self):
+        for status, expected, limit in ((401, "did not accept", 65536), (403, "did not accept", 65536),
+                                        (302, "HTTP 302", 0), (500, "HTTP 500", 0)):
+            body = io.BytesIO(b" " * 200_000)
+            read = []
+            body.close = lambda: read.append(body.tell())
+            error = urllib.error.HTTPError("https://example.invalid", status, "refused", {}, body)
+            with self.subTest(status=status), self.assertRaisesRegex(VoiceListError, expected):
+                list_voices("fake-key", pages(error)[0])
+            self.assertEqual(read[0], limit)
 
     def test_repeated_names_get_distinct_labels(self):
         self.assertEqual(label_voices({"abcdefgh": "Sam", "zyxwvuts": "sam", "one": "Ann"}), {
@@ -758,7 +836,8 @@ class CallTabTests(unittest.TestCase):
             app.open_memory()
             app.engine.memory.path.write_text("- edited by hand\n", encoding="utf-8")
             app.open_memory()
-        opened.assert_called_with(["notepad.exe", str(app.engine.memory.path)])
+        notepad = str(Path(os.environ["SystemRoot"]) / "System32" / "notepad.exe")
+        opened.assert_called_with([notepad, str(app.engine.memory.path)])
         self.assertEqual(app.engine.memory.path.read_text(encoding="utf-8"), "- edited by hand\n")
 
     def test_unavailable_device_is_marked_until_it_returns(self):

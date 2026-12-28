@@ -871,6 +871,17 @@ class PreviewRequestTests(EngineTest):
         self.assertIsNone(voice.NoRedirects().redirect_request(None, None, 302, "", {}, "https://elsewhere"))
 
 
+class VoiceListRequestTests(EngineTest):
+    def test_a_redirect_is_refused_and_the_key_goes_nowhere_else(self):
+        elsewhere = serve(self)
+        for status in (301, 302, 303, 307, 308):
+            self.service.answer = status, {"Location": f"{elsewhere.url}/taken"}
+            with self.subTest(status=status), self.assertRaisesRegex(voice.VoiceListError, f"HTTP {status}"):
+                voice.list_voices("typed-secret")
+        self.assertEqual(elsewhere.requests, [])
+        self.assertEqual(len(self.service.requests), 5)
+
+
 class Speakers:
     """Stands in for sounddevice's output stream and records what is played."""
 

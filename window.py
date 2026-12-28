@@ -475,7 +475,7 @@ class Host:
     def open_memory(self, engine):
         try:
             engine.memory.create()
-            subprocess.Popen(["notepad.exe", str(engine.memory.path)])
+            subprocess.Popen([agent_voice.notepad_program(), str(engine.memory.path)])
         except OSError:
             self.message("The memory file could not be opened.")
 

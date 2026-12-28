@@ -19,12 +19,13 @@ import wave
 
 import agent_voice
 from diagnostics import LOG, failure_details, log_exception
-from voice import BLOCK, NOISE_CAPTIONS, RATE, device_label, resolve_device
+from voice import BLOCK, NOISE_CAPTIONS, RATE, bounded_read, device_label, open_without_redirects, resolve_device
 
 
 TRANSCRIPTION_URL = "https://api.openai.com/v1/audio/transcriptions"
 TRANSCRIPTION_MODEL = "gpt-4o-mini-transcribe"
 TRANSCRIPTION_TIMEOUT = 60  # Seconds without progress
+TRANSCRIPTION_LIMIT = 1_000_000  # Bytes
 RECORDING_LIMIT = 300  # Seconds
 STALL_LIMIT = 2  # Seconds without microphone frames before it counts as failed
 SHORTEST = 0.3  # Seconds; anything less is an accidental click
@@ -275,8 +276,9 @@ def transcribe(key, recording, wanted):
         raise TalkProblem("The OpenAI key contains invalid characters, so nothing was sent. Check it in Settings.")
     for _ in range(2):
         try:
-            with urllib.request.urlopen(transcription_request(key, recording), timeout=TRANSCRIPTION_TIMEOUT) as response:
-                text = json.load(response)["text"]
+            request = transcription_request(key, recording)
+            with open_without_redirects(request, timeout=TRANSCRIPTION_TIMEOUT) as response:
+                text = json.loads(bounded_read(response, TRANSCRIPTION_LIMIT))["text"]
             if not isinstance(text, str):
                 raise TypeError("The text is not a string")
             return text

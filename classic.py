@@ -211,7 +211,7 @@ class App:
     def open_memory(self):
         try:
             self.engine.memory.create()
-            subprocess.Popen(["notepad.exe", str(self.engine.memory.path)])
+            subprocess.Popen([agent_voice.notepad_program(), str(self.engine.memory.path)])
         except OSError:
             messagebox.showwarning("Workspace Voice", "The memory file could not be opened.")
 

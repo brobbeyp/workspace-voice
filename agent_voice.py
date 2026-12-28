@@ -12,7 +12,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import textwrap
@@ -341,7 +340,27 @@ HC_FAILURES = (OSError, subprocess.SubprocessError, AttributeError, KeyError, Ty
 
 
 def hc_program():
-    return str(shutil.which("hc") or Path(os.environ["LOCALAPPDATA"]) / "Programs/herdr-core/hc.exe")
+    """Return the installed hc.exe, or the first on PATH. Raises FileNotFoundError without one.
+
+    Windows would look in the current folder first, often a downloaded repo, so only full paths are used.
+    A .cmd or .bat is never used, because it would read the spoken words as more commands.
+    """
+    local = os.environ.get("LOCALAPPDATA", "")
+    folders = [Path(local) / "Programs/herdr-core"] if Path(local).is_absolute() else []
+    folders += [Path(entry.strip('"')) for entry in os.environ.get("PATH", "").split(os.pathsep)]
+    for folder in folders:
+        program = folder / "hc.exe"
+        if folder.is_absolute() and program.is_file():
+            return str(program)
+    raise FileNotFoundError("hc.exe was not found")
+
+
+def notepad_program():
+    """Return Notepad's full path, so that one in the current folder is never started instead."""
+    windows = Path(os.environ.get("SystemRoot", ""))
+    if not windows.is_absolute():
+        raise FileNotFoundError("The Windows folder was not found")
+    return str(windows / "System32/notepad.exe")
 
 
 def list_terminals(environment=None):

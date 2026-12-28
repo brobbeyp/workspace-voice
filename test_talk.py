@@ -27,6 +27,7 @@ from classic import App
 from engine import DOUBLE_CLICK
 import talk
 import test_agent_voice
+import test_engine
 
 
 LOUD = (b"\x00\x20" + b"\x00\xe0") * 240  # 20 ms at a quarter of full volume
@@ -138,7 +139,7 @@ class TalkWindowTest(test_agent_voice.WindowTests):
             return json.dumps({"terminals": [found, {**found, "address": "t5", "status": "idle"}]}).encode()
 
         for change in (patch("engine.DOUBLE_CLICK", 0),  # So a test can talk again at once
-                       patch("sounddevice.RawInputStream", side_effect=microphone), patch("urllib.request.urlopen", urlopen),
+                       patch("sounddevice.RawInputStream", side_effect=microphone), patch("talk.open_without_redirects", urlopen),
                        patch("talk.subprocess.Popen", popen), patch("agent_voice.list_terminals", terminals),
                        patch("agent_voice.hc_program", lambda: "hc.exe"),
                        patch.dict(os.environ, {"HC_TERMINAL": "t9", "hc_session": "x", "OTHER": "kept"})):
@@ -822,11 +823,26 @@ class AgentCheckTests(unittest.TestCase):
         self.assertEqual([name for name in environment if name.upper().startswith("HC_")], [])
         self.assertEqual(environment["OTHER"], "kept")
 
+    def test_without_hc_nothing_is_run_and_nothing_may_be_sent(self):
+        with (patch("agent_voice.subprocess.run") as run,
+              patch("agent_voice.hc_program", side_effect=FileNotFoundError), patch.object(talk.LOG, "warning")):
+            self.assertEqual(talk.check_agent("t4"), (talk.NOT_CONFIRMED, None))
+        run.assert_not_called()
+
+
+class MissingHerdrTests(TalkWindowTest):
+    def test_without_hc_nothing_is_said_to_be_sent(self):
+        with patch("agent_voice.hc_program", side_effect=FileNotFoundError):
+            self.say()  # Herdr's answer is faked, so it is the send itself that finds no hc
+        self.assertIn("were not sent", self.app.status.get())
+        self.assertEqual(self.sends, [])
+
 
 class TranscribeTests(unittest.TestCase):
     def transcribe(self, *results, wanted=lambda: True, key="key"):
         """Return the text or problem, and how many requests were made."""
-        with patch("urllib.request.urlopen", side_effect=results) as opened, patch.object(talk.LOG, "warning") as warned:
+        with (patch("talk.open_without_redirects", side_effect=results) as opened,
+              patch.object(talk.LOG, "warning") as warned):
             try:
                 result = talk.transcribe(key, b"audio", wanted)
             except talk.TalkProblem as problem:
@@ -850,6 +866,39 @@ class TranscribeTests(unittest.TestCase):
             result, count = self.transcribe(Answer(body), answer("No."))
             self.assertEqual(count, 1)
             self.assertIn("could not read", result)
+
+    def test_an_oversized_answer_is_refused_without_reading_it_all(self):
+        huge = Answer(b'{"text": "' + b"a" * 3 * talk.TRANSCRIPTION_LIMIT + b'"}')
+        read = []
+        huge.close = lambda: read.append(huge.tell())
+        result, count = self.transcribe(huge, answer("No."))
+        self.assertEqual(count, 1)
+        self.assertIn("could not read", result)
+        self.assertLessEqual(read[0], talk.TRANSCRIPTION_LIMIT + 65536)
+
+    def test_a_redirect_is_refused_and_not_followed(self):
+        elsewhere = test_engine.serve(self)
+        service = test_engine.serve(self)
+        requests = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                requests.append(self.rfile.read(int(self.headers["Content-Length"])))
+                self.send_response(self.server.status)
+                self.send_header("Location", f"{elsewhere.url}/taken")
+                self.end_headers()
+
+            def log_message(self, *arguments):
+                pass
+
+        service.RequestHandlerClass = Handler
+        with (patch("talk.TRANSCRIPTION_URL", service.url),
+              patch.dict(os.environ, {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"})):
+            for status in (301, 302, 303, 307, 308):
+                service.status = status
+                with self.subTest(status=status), self.assertRaisesRegex(talk.TalkProblem, f"HTTP {status}"):
+                    talk.transcribe("test-key", b"audio", lambda: True)
+        self.assertEqual((len(requests), elsewhere.requests), (5, []))
 
     def test_canceled_is_not_retried_and_a_bad_key_is_not_sent(self):
         self.assertEqual(self.transcribe(TimeoutError(), answer("No."), wanted=lambda: False)[1], 1)

@@ -706,6 +706,16 @@ class MicrophoneTests(WindowTest):
             host.api.list_microphones()
             self.assertIn("could not be listed", self.listed(host, 1)["problem"])
 
+    def test_memory_is_opened_in_notepad_by_its_full_path(self):
+        host = self.host()
+        with patch("window.subprocess.Popen") as opened:
+            host.api.open_memory()
+            self.settle(host)
+        program, file = opened.call_args.args[0]
+        self.assertEqual(program, str(Path(os.environ["SystemRoot"]) / "System32" / "notepad.exe"))
+        self.assertTrue(Path(program).is_absolute())
+        self.assertEqual(file, str(self.local / "memories.md"))
+
     def test_a_file_that_cannot_be_opened_is_said(self):
         host = self.host()
         with patch("window.os.startfile", side_effect=OSError):

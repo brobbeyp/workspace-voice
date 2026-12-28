@@ -57,6 +57,7 @@ The [guide](docs/guide.md) covers every behavior in detail.
 - **The microphone has limits.** When talking to an agent, it is on only between two clicks, and turns off after five minutes without sending.
 - **Keys are encrypted** for your Windows account and never shown again in the window.
 - **Your words are not logged.** Logs hold error types and code locations, not conversations.
+- **Programs under my Windows account are trusted.** Other programs running under the same account, including the coding agents, could press the app's buttons, edit its memory file or read the saved keys. Windows encryption protects the keys from other accounts, not from programs in this one. The app doesn't protect against any of that.
 
 **What leaves the computer:** recordings and saved memories go to OpenAI, and text to be spoken goes to ElevenLabs. The app blocks some common kinds of secrets from being saved to memory, but it can't catch them all.
 
@@ -81,6 +82,8 @@ In PowerShell, from this folder:
 py -m venv "$env:LOCALAPPDATA\WorkspaceVoice\venv"
 & "$env:LOCALAPPDATA\WorkspaceVoice\venv\Scripts\python.exe" -m pip install -r requirements.txt
 ```
+
+`requirements.txt` pins exact versions with file hashes, so pip refuses a file that has been altered.
 
 Then double-click **Open Workspace Voice.cmd**. The first time, it asks for your keys, a voice, a microphone and speakers.
 

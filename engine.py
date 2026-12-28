@@ -937,7 +937,7 @@ class Engine:
                       phase="problem")
             return
         config = dict(
-            input=None, eleven_key=key, openai_key=self.key("openai"), private=True,
+            input=None, eleven_key=key, openai_key=self.key("openai"),
             output=next((index for index, identity in self.outputs.values() if identity == self.saved.get("output")), None),
             output_identity=self.saved.get("output"),
         )
@@ -1121,7 +1121,7 @@ def check_openai_key(key):
 def check_eleven_key(key):
     """Return what to say about this key. Blocks, so call it off the main thread."""
     try:
-        list_voices(key, open_url=urllib.request.build_opener(NoRedirects).open)
+        list_voices(key)
     except VoiceListError as error:
         cause = error.__cause__ or error
         status = cause.code if isinstance(cause, urllib.error.HTTPError) else None

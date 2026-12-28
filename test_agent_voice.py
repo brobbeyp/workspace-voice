@@ -242,6 +242,83 @@ class SelectionTests(AgentVoiceTest):
                 self.assertFalse(agent_voice.agent_gone("t4"))
 
 
+class ProgramTests(unittest.TestCase):
+    """Which hc.exe and Notepad are started. The current folder is often a downloaded repo, so never from there."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.current = self.root / "repo"
+        self.put("repo", "hc.exe", "hc.cmd", "hc.bat")
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.current)
+        change = patch.dict(os.environ, {"PATH": "", "LOCALAPPDATA": str(self.root / "local")})
+        change.start()
+        self.addCleanup(change.stop)
+        # Claude Code sets this in its own shells, and it hides the problem
+        os.environ.pop("NoDefaultCurrentDirectoryInExePath", None)
+
+    def put(self, folder, *names):
+        (self.root / folder).mkdir(parents=True, exist_ok=True)
+        for name in names:
+            (self.root / folder / name).write_bytes(b"")
+        return self.root / folder
+
+    def path(self, *entries):
+        os.environ["PATH"] = os.pathsep.join(map(str, entries))
+
+    def test_a_program_in_the_current_folder_is_never_chosen(self):
+        for entries in ((), ("",), (".",), ("", ".", self.root / "nowhere")):
+            self.path(*entries)
+            with self.subTest(entries=entries), self.assertRaises(FileNotFoundError):
+                agent_voice.hc_program()
+        found = self.put("tools", "hc.exe") / "hc.exe"
+        self.path("", ".", self.root / "tools")
+        self.assertEqual(agent_voice.hc_program(), str(found))
+        installed = self.put("local/Programs/herdr-core", "hc.exe") / "hc.exe"
+        self.assertEqual(agent_voice.hc_program(), str(installed))  # Before any on PATH
+        self.path()
+        self.assertEqual(agent_voice.hc_program(), str(installed))
+
+    def test_relative_entries_and_batch_files_are_skipped(self):
+        self.put("repo/bin", "hc.exe")
+        batch = self.put("batch", "hc.cmd", "hc.bat", "hc")
+        (self.root / "folder/hc.exe").mkdir(parents=True)  # Not a file
+        entries = ["bin", r".\bin", "..\\repo", self.current.drive + "bin", str(self.current)[2:], batch, self.root / "folder"]
+        self.path(*entries)
+        with self.assertRaises(FileNotFoundError):
+            agent_voice.hc_program()
+        found = self.put("with spaces", "hc.exe") / "hc.exe"
+        self.path(*entries, f'"{found.parent}"')
+        self.assertEqual(agent_voice.hc_program(), str(found))
+
+    def test_without_a_usable_local_folder_only_path_is_searched(self):
+        self.put("repo/Programs/herdr-core", "hc.exe")
+        for local in (None, "", ".", "repo"):
+            os.environ.pop("LOCALAPPDATA", None)
+            if local is not None:
+                os.environ["LOCALAPPDATA"] = local
+            with self.subTest(local=local), self.assertRaises(FileNotFoundError):
+                agent_voice.hc_program()
+
+    def test_no_hc_is_no_clear_answer(self):
+        with patch("agent_voice.subprocess.run") as run:
+            self.assertFalse(agent_voice.agent_gone("t4"))
+        run.assert_not_called()
+
+    def test_notepad_is_the_one_in_the_windows_folder(self):
+        with patch.dict(os.environ, {"SystemRoot": str(self.root)}):
+            self.assertEqual(agent_voice.notepad_program(), str(self.root / "System32" / "notepad.exe"))
+        for root in (None, "", ".", "Windows"):
+            with self.subTest(root=root), patch.dict(os.environ):
+                os.environ.pop("SystemRoot", None)
+                if root is not None:
+                    os.environ["SystemRoot"] = root
+                with self.assertRaises(FileNotFoundError):
+                    agent_voice.notepad_program()
+
+
 class PressTests(AgentVoiceTest):
     def test_press_needs_a_running_app_and_the_agent_that_is_on(self):
         agent_voice.turn_on("t4", "Lead")
@@ -448,6 +525,7 @@ class WindowTests(AgentVoiceTest):
             patch("sounddevice.RawInputStream", side_effect=AssertionError("microphone opened")),
             patch("websockets.asyncio.client.connect", side_effect=AssertionError("network used")),
             patch("urllib.request.urlopen", side_effect=AssertionError("network used")),
+            patch("urllib.request.OpenerDirector.open", side_effect=AssertionError("network used")),
             patch("talk.subprocess.Popen", side_effect=AssertionError("program started")),  # Such as the real hc
             patch.dict(os.environ),
         ):
@@ -503,7 +581,6 @@ class WindowTests(AgentVoiceTest):
         self.reply("**Hello** there")
         self.wait(lambda: self.spoken)
         self.assertEqual(self.spoken, [("Hello there. ", "one")])
-        self.assertIs(self.app.engine.reading.session.config["private"], True)
         self.assertEqual(self.shown(), "**Hello** there")
         self.assertEqual(self.buttons(), ["normal", "normal", "disabled"])
         self.assertEqual(self.replies(), [])
@@ -880,16 +957,16 @@ class SpeechTests(unittest.IsolatedAsyncioTestCase):
 
 
 class PrivacyTests(unittest.IsolatedAsyncioTestCase):
-    async def test_server_text_is_not_logged_for_agent_replies(self):
+    async def test_server_text_is_never_logged(self):
         async def server():
             yield json.dumps({"error": "bad_input", "message": "Private words", "code": 1008})
 
-        for private in (True, False):
-            session = engine_module.VoiceSession({"private": private}, queue.SimpleQueue(), threading.Event(),
-                                              queue.SimpleQueue(), lambda: "one")
-            with self.assertLogs("workspace_voice") as log, self.assertRaises(RuntimeError):
-                await session.receive_speech(server(), 0, None, "one")
-            self.assertEqual("Private" in " ".join(log.output), not private)
+        session = engine_module.VoiceSession({}, queue.SimpleQueue(), threading.Event(), queue.SimpleQueue(),
+                                             lambda: "one")
+        with self.assertLogs("workspace_voice") as log, self.assertRaises(RuntimeError):
+            await session.receive_speech(server(), 0, None, "one")
+        self.assertIn("bad_input, error code 1008", " ".join(log.output))
+        self.assertNotIn("Private", " ".join(log.output))
 
 
 @unittest.skipUnless(HOOK, "No current speak.ps1. Set WORKSPACE_VOICE_HOOK to its path.")

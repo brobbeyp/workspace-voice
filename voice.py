@@ -33,6 +33,9 @@ NOISE_CAPTIONS = {"[noise]", "[background noise]", "[music]", "[silence]", "[cou
 SPEECH_MODEL = "eleven_v4_turbo"
 VOICES_URL = "https://api.elevenlabs.io/v2/voices"
 VOICE_URL = "https://api.elevenlabs.io/v1/voices"  # Followed by a voice ID, for its free sample
+VOICE_PAGE_LIMIT = 5_000_000  # Bytes
+VOICE_PAGES = 50  # Of 100 voices each
+ERROR_BODY_LIMIT = 65536  # Bytes
 PREVIEW_TIMEOUT = 10  # Seconds for each of the two preview requests
 VOICE_DETAILS_LIMIT = 1_000_000  # Bytes
 SAMPLE_LIMIT = 5_000_000  # Bytes
@@ -65,20 +68,21 @@ class ConversationDisconnected(ConnectionError):
     """OpenAI closed the conversation transport."""
 
 
+def safe_identifier(value, keys=()):
+    """Return value if it looks like a code and holds no key, or "" for anything that may be free text."""
+    if (isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.\[\]-]{1,90}", value)
+            and not value.startswith(("sk-", "sess-")) and redact(value, keys) == value):
+        return value
+    return ""
+
+
 def session_error(details):
     """Display structured startup diagnostics without echoing provider message text."""
     if not isinstance(details, dict):
         details = {}
 
-    def identifier(name):
-        value = details.get(name)
-        if (isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.\[\]-]{1,90}", value)
-                and not value.startswith(("sk-", "sess-"))):
-            return value
-        return ""
-
-    code = identifier("code")
-    parameter = identifier("param")
+    code = safe_identifier(details.get("code"))
+    parameter = safe_identifier(details.get("param"))
     hints = {
         "invalid_api_key": "Check the OpenAI key in the app and whether it has expired.",
         "insufficient_permissions": "Check Model capabilities → Request on the OpenAI key.",
@@ -154,25 +158,55 @@ def conversation_model():
     return os.getenv("WORKSPACE_VOICE_OPENAI_MODEL", "gpt-realtime-2.1")
 
 
-def list_voices(key, open_url=urllib.request.urlopen):
+class NoRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None  # The redirect is then an error, and the key goes nowhere else
+
+
+def open_without_redirects(request, timeout):
+    return urllib.request.build_opener(NoRedirects).open(request, timeout=timeout)
+
+
+class AnswerTooLarge(ValueError):
+    """An answer was larger than the app reads."""
+
+
+def bounded_read(response, limit, deadline=None):
+    """Read an answer, counting what arrives, because Content-Length can be wrong or missing."""
+    body = bytearray()
+    while piece := response.read1(65536):
+        body.extend(piece)
+        if len(body) > limit:
+            raise AnswerTooLarge("The answer is too large")
+        if deadline is not None and time.monotonic() > deadline:
+            raise TimeoutError
+    if getattr(response, "length", None):  # read1 does not say that the connection closed early
+        raise http.client.IncompleteRead(bytes(body))
+    return bytes(body)
+
+
+def list_voices(key, open_url=None):
     """Return every (voice ID, name) in the ElevenLabs account. Blocks, so call it off the main thread."""
     if not key:
         raise VoiceListError("Add an ElevenLabs key in Settings to list your voices.")
     if not (key.isascii() and key.isprintable()):
         raise VoiceListError("The ElevenLabs key contains invalid characters. Check it in Settings.")
+    open_url = open_url or open_without_redirects
     voices = {}
     seen = set()
     token = None
     try:
-        while True:
+        for _ in range(VOICE_PAGES):
             query = {"page_size": 100, "include_total_count": "false"}
             if token:
                 query["next_page_token"] = token
             request = urllib.request.Request(f"{VOICES_URL}?{urlencode(query)}")
             request.add_unredirected_header("xi-api-key", key)
             with open_url(request, timeout=10) as response:
-                page = json.load(response)
+                page = json.loads(bounded_read(response, VOICE_PAGE_LIMIT))
             for voice in page["voices"]:
+                if not isinstance(voice["voice_id"], str):
+                    raise TypeError("A voice ID is not text")
                 voices[voice["voice_id"]] = str(voice.get("name") or voice["voice_id"])
             token = page.get("next_page_token")
             if not page.get("has_more"):
@@ -180,6 +214,8 @@ def list_voices(key, open_url=urllib.request.urlopen):
             if not token or token in seen:
                 raise ValueError("Voice list paging did not advance")
             seen.add(token)
+        else:
+            raise ValueError("The voice list has too many pages")
     except urllib.error.HTTPError as error:
         with error:
             raise VoiceListError(voice_list_refusal(error)) from error
@@ -195,29 +231,25 @@ def list_voices(key, open_url=urllib.request.urlopen):
 
 
 def voice_list_refusal(error):
+    other = f"ElevenLabs could not list voices (HTTP {error.code}). Try Refresh."
+    if error.code not in (401, 403):
+        return other
     try:
-        status = json.load(error)["detail"]["status"]
+        status = json.loads(error.read(ERROR_BODY_LIMIT))["detail"]["status"]
     except (OSError, http.client.HTTPException, KeyError, TypeError, ValueError):
         status = None
     if status == "missing_permissions":
         return "The ElevenLabs key needs the Voices (Read) permission to list voices."
-    if error.code in (401, 403):
-        return "ElevenLabs did not accept the key for listing voices. Check the key and its Voices (Read) permission."
-    return f"ElevenLabs could not list voices (HTTP {error.code}). Try Refresh."
+    return "ElevenLabs did not accept the key for listing voices. Check the key and its Voices (Read) permission."
 
 
 class PreviewProblem(RuntimeError):
     """There is no sample to play. The message is safe to display."""
 
 
-class NoRedirects(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None  # The redirect is then an error, and the key goes nowhere else
-
-
 def preview_sample(key, voice_id, open_url=None):
     """Return the MP3 sample ElevenLabs keeps for a voice. Nothing is generated. Blocks, so call it off the main thread."""
-    open_url = open_url or urllib.request.build_opener(NoRedirects).open
+    open_url = open_url or open_without_redirects
     if voice_id in (".", ".."):
         raise PreviewProblem("ElevenLabs does not know this voice ID.")
     request = urllib.request.Request(f"{VOICE_URL}/{quote(voice_id, safe='')}")
@@ -241,17 +273,13 @@ def preview_sample(key, voice_id, open_url=None):
 
 
 def read_limited(open_url, request, limit):
-    """Read an answer, counting what arrives, because Content-Length can be wrong or missing."""
+    """Return a preview answer, within a time and size limit."""
     deadline = time.monotonic() + PREVIEW_TIMEOUT
-    body = bytearray()
     with open_url(request, timeout=PREVIEW_TIMEOUT) as response:
-        while piece := response.read1(65536):
-            body.extend(piece)
-            if len(body) > limit:
-                raise PreviewProblem("The sample for this voice is too large to play.")
-            if time.monotonic() > deadline:
-                raise TimeoutError
-    return bytes(body)
+        try:
+            return bounded_read(response, limit, deadline)
+        except AnswerTooLarge as error:
+            raise PreviewProblem("The sample for this voice is too large to play.") from error
 
 
 def sample_address_allowed(address):
@@ -750,7 +778,7 @@ class VoiceSession:
                     await self.finish_pending_turn(send)
                 return True
             code = error.get("code")
-            LOG.warning("OpenAI refused a reply (type=%s code=%s)", error.get("type"), code)
+            self.log_openai_error("OpenAI refused a reply", error)
             if code == "conversation_already_has_active_response" and self.refusals < MAX_REFUSALS:
                 # The interrupted reply is still ending. Keep the turn; resume_turn asks again when it has
                 self.refusals += 1
@@ -761,6 +789,14 @@ class VoiceSession:
             else:
                 self.report("problem", "OpenAI refused the reply. Please say that again.")
             return True
+
+    def keys(self):
+        return [self.config.get("eleven_key"), self.config.get("openai_key")]
+
+    def log_openai_error(self, what, error):
+        """Log an error's codes, never its message, which can quote the conversation."""
+        LOG.warning("%s (type=%s code=%s)", what, safe_identifier(error.get("type"), self.keys()),
+                    safe_identifier(error.get("code"), self.keys()))
 
     async def cancel_reply(self, send):
         """Cancel the current reply, or one that was requested and has not started yet."""
@@ -855,8 +891,7 @@ class VoiceSession:
                 error = event.get("error", {})
                 if (not await self.reply_refused(error, send)
                         and error.get("code") != "response_cancel_not_active"):
-                    LOG.warning("OpenAI sent a session error (type=%s code=%s)",
-                                error.get("type"), error.get("code"))
+                    self.log_openai_error("OpenAI sent a session error", error)
                     self.report("problem", "OpenAI reported a voice session error.")
         if not self.stop.is_set():
             raise ConversationDisconnected()
@@ -991,8 +1026,7 @@ class VoiceSession:
                 except ExceptionGroup as error:
                     # Sending can hit the closed socket while the event that explains it is behind unplayed audio
                     if error.subgroup(ConnectionClosed):
-                        unread_code = await unread_error_code(
-                            socket, [self.config.get("eleven_key"), self.config.get("openai_key")])
+                        unread_code = await unread_error_code(socket, self.keys())
                     raise
                 async with asyncio.timeout(65):
                     while self.playback.pending(generation):
@@ -1002,39 +1036,6 @@ class VoiceSession:
         except (OSError, TimeoutError, WebSocketException, ExceptionGroup) as error:
             LOG.warning("ElevenLabs %s failed after %.2f s: %s",
                         phase, time.monotonic() - started_at, failure_details(error))
-            
-            # Log close frame information for ConnectionClosedError
-            def log_close_frames(exc):
-                """Recursively walk exception groups and log close frames."""
-                if hasattr(exc, 'rcvd') or hasattr(exc, 'sent'):
-                    # This is a WebSocket connection error with close frame info
-                    if hasattr(exc, 'rcvd') and exc.rcvd:
-                        key = self.config.get("eleven_key")
-                        reason = exc.rcvd.reason.replace(key, "[key]") if key else exc.rcvd.reason
-                        LOG.warning("ElevenLabs close rcvd code=%d reason=%r", 
-                                  exc.rcvd.code, reason[:200] if reason else None)
-                    if hasattr(exc, 'sent') and exc.sent:
-                        key = self.config.get("eleven_key")
-                        reason = exc.sent.reason.replace(key, "[key]") if key else exc.sent.reason
-                        LOG.warning("ElevenLabs close sent code=%d reason=%r", 
-                                  exc.sent.code, reason[:200] if reason else None)
-                
-                # Handle ExceptionGroup or similar group exceptions
-                if hasattr(exc, '__cause__') and exc.__cause__ is not None:
-                    log_close_frames(exc.__cause__)
-                
-                # Handle nested exceptions in groups
-                if hasattr(exc, 'exceptions'):
-                    for nested_exc in exc.exceptions:
-                        log_close_frames(nested_exc)
-            
-            # Walk the error to find close frames
-            try:
-                if not self.config.get("private"):
-                    log_close_frames(error)
-            except Exception:
-                pass  # Don't let logging errors break the main flow
-            
             if generation == self.playback.generation:
                 self.playback.cut()
                 self.report("problem", f"ElevenLabs speech failed ({unread_code or speech_failure(error)[1]}). "
@@ -1055,15 +1056,9 @@ class VoiceSession:
             else:
                 event = json.loads(message)
                 if event.get("error") or event.get("message"):
-                    status = event.get("code")
-                    if type(status) is int:
-                        LOG.warning("ElevenLabs reported a stream error (status=%d)", status)
-                    keys = [self.config.get("eleven_key"), self.config.get("openai_key")]
-                    if not self.config.get("private"):  # Server text can quote what was being read
-                        LOG.warning("ElevenLabs error: %r message: %r",
-                                    redact(event.get("error", ""), keys)[:200],
-                                    redact(event.get("message", ""), keys)[:200])
-                    raise SpeechStreamError(stream_error_code(event, keys))
+                    code = stream_error_code(event, self.keys())  # Never its text, which can quote the reply
+                    LOG.warning("ElevenLabs reported a stream error: %s", code or "no code")
+                    raise SpeechStreamError(code)
                 if event.get("audio"):
                     async with asyncio.timeout(65):
                         audio = base64.b64decode(event["audio"])

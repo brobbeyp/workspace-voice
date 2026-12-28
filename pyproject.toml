@@ -1,21 +1,15 @@
-[build-system]
-requires = ["setuptools>=45", "wheel"]
-build-backend = "setuptools.build_meta"
-
 [project]
 name = "workspace-voice"
 version = "0.1.0"
-description = "Desktop audio and streaming protocol for Workspace Voice"
-authors = [
-    {name = "Workspace Team"},
-]
-license = {text = "MIT"}
+description = "Talk to AI coding agents, and hear their replies in a voice you choose"
+authors = [{name = "Peter Brobbey"}]
+license = {file = "LICENSE"}
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.13"
 classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
-    "License :: OSI Approved :: MIT License",
-    "Operating System :: OS Independent",
 ]
 dependencies = [
     "sounddevice>=0.5,<1",
@@ -24,11 +18,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = [
-    "pytest>=6.0",
-    "black>=22.0",
-    "flake8>=3.8",
-]
+dev = ["playwright"]
 
-[project.urls]
-Homepage = "https://github.com/workspace/workspace-voice"
+[tool.setuptools]
+py-modules = []

@@ -1,158 +1,109 @@
 # Workspace Voice
 
-This module provides desktop audio and streaming protocol for Workspace Voice. It handles:
+I plan software by talking. Workspace Voice lets me click one button, describe what I want to an AI coding agent, and hear its reply in a voice I chose. What I say shapes the written plan, and I review that plan before any build starts.
 
-- Audio input/output through sounddevice
-- WebSocket communication with OpenAI's voice API
-- Text-to-speech synthesis using ElevenLabs
-- Natural conversation flow with interruption handling
-- Proper buffering and streaming of audio data
+![The Workspace Voice window during a sample conversation with a coding agent](docs/window.png)
 
-## Key Improvements
+*Sample conversation.*
 
-1. **Enhanced Audio Streaming**: 
-   - Better buffer management to prevent audio cutoffs
-   - Improved chunking logic for natural speech flow
-   - Optimized TTS parameters to reduce interruptions
+> **Work in progress.** I use this on my own Windows 11 computer. It has automated tests, but it isn't a finished product, and a security review is still to come.
 
-2. **Interruption Handling**:
-   - Proper handling of user interruptions during replies
-   - Better state management during conversation turns
-   - Improved voice quality and naturalness
+## Why I built it
 
-3. **Memory Management**:
-   - Prevents memory buildup from large text chunks
-   - Optimized audio buffer sizing to prevent overflow
-   - Efficient text processing for TTS synthesis
+I like talking with AI, but the voice modes in the desktop apps usually weren't enough for me. I started with a simple way to use my own ElevenLabs voices in a voice chat with one assistant.
 
-## Configuration
+Then I began running several coding agents at once in Herdr, a desktop app that shows each agent in its own terminal pane. The app grew into a voice layer for that setup. I pick an agent, talk to it, and hear its answer read back. Saying everything at once is much faster for me than typing it, and the agent gets more context to plan from.
 
-The app needs an OpenAI key and an ElevenLabs key. Enter them under Settings, or set them as Windows environment variables:
+## What it does
 
-```batch
-setx OPENAI_API_KEY your_openai_api_key_here
-setx ELEVEN_LABS_API_KEY your_elevenlabs_api_key_here
+- **Talk to an agent.** Click the microphone on an agent's pane, speak, and click Send. Your words are typed into that agent.
+- **Hear replies.** The agent's answer is read aloud in the ElevenLabs voice you choose, skipping code, tables and links.
+- **Switch agents.** One agent is active at a time. Click another agent's speaker button to switch.
+- **Just chat.** Have a live voice conversation with an assistant, interrupt it, and replay answers. It remembers short facts between calls, in a text file you can edit.
+
+It works with Claude Code, Antigravity CLI, Codex CLI and Gemini CLI.
+
+## How it works
+
+```mermaid
+flowchart LR
+    You -- speech --> App[Workspace Voice]
+    App -- recording --> STT[OpenAI transcription]
+    STT -- text --> App
+    App -- typed message --> Agent[Chosen agent in Herdr]
+    Agent -- reply, through a hook --> App
+    App -- reply text --> TTS[ElevenLabs]
+    TTS -- audio --> You
 ```
 
-Then open the app again. While a key is missing, the app opens on a short setup: enter and test the keys, then choose a voice, a microphone and speakers. Which key is used, for each one:
+Live chat uses OpenAI's Realtime API to listen and answer, and ElevenLabs to speak. The app is Python, with a small web page as its window.
 
-- After you click **Save**, a key saved in Settings is used. If none is saved, the Windows one is used.
-- Before the first save, the Windows key still wins over a saved one, so an old saved key can't suddenly take over.
-- Key fields start empty, because saved keys are never shown. Leave a field empty to keep the key in use, type to replace it, or click **Remove saved key** and then **Save** to go back to the Windows one. A Windows key is never copied into the settings file.
+| Part | Files |
+|---|---|
+| Live calls, speech and audio | `voice.py` |
+| Talking to an agent | `talk.py` |
+| Hearing an agent | `agent_voice.py`, `herdr/speak.ps1` |
+| Memory between calls | `memory.py` |
+| App logic, separate from the window | `engine.py` |
+| Window | `window.py`, `web/`, and `classic.py` as a fallback |
+| Buttons in Herdr | `herdr/voice-pane/` |
 
-The line under each field says which is in use. Each **Test** button checks one key, as it would be after saving, without saving it. For OpenAI it lists the models and for ElevenLabs your voices, both free. An ElevenLabs key without the Voices (Read) permission fails this test even if it can speak.
+The [guide](docs/guide.md) covers every behavior in detail.
 
-The voice is not read from the environment. Choose it from the Voice list: it is saved right away and applies from the next reply, even during a call. The list needs an ElevenLabs key with the Voices (Read) permission. Click Refresh after changing the voices in your account.
+## Safety choices
 
-If the list is unavailable, or a voice is not in it, open Settings, click **Use a voice ID instead**, paste the ID and click **Save**. The default is `nCS9KsZnxxk2JLwnb4tJ`.
+- **No approvals by voice.** This is deliberate. When an agent is waiting for permission, nothing is typed. I read the request and answer it myself.
+- **No commands by voice.** Marks that agents read as commands, such as `/` and `!`, are removed from the start of a message.
+- **The microphone has limits.** When talking to an agent, it is on only between two clicks, and turns off after five minutes without sending.
+- **Keys are encrypted** for your Windows account and never shown again in the window.
+- **Your words are not logged.** Logs hold error types and code locations, not conversations.
 
-**Preview** in Settings plays the sample ElevenLabs keeps for the voice, on the speakers selected there. No speech is generated. It is unavailable during a call, a reading or a recording.
+**What leaves the computer:** recordings and saved memories go to OpenAI, and text to be spoken goes to ElevenLabs. The app blocks some common kinds of secrets from being saved to memory, but it can't catch them all.
 
-**Details**, at the bottom of the window, shows the conversation model, speech model, microphone and speakers in use. Change the devices under Settings; they apply to the next call. To use another conversation model, set `WORKSPACE_VOICE_OPENAI_MODEL` before opening the app.
+## How it was built
 
-### The window
+I directed AI coding agents, and they wrote the code. I decided what to build, set the limits, tested features by hand, and approved each merge.
 
-The window shows what the app is doing, one main button (**Start call**, **End call** or **Send**), and the conversation: what you said, the assistant's replies and the agent's. The last 200 entries are kept until the app closes and are never written to disk. **Clear** empties them. **Esc** is Interrupt.
+For the larger features, one agent built from a written spec, a separate agent checked the work, and the findings were fixed before the tests ran again. Two examples of what that caught:
 
-**Hide conversation** takes the text out of the window, for when you share your screen, and remembers that choice in `%LOCALAPPDATA%\WorkspaceVoice\window.json`. Nothing is lost: **Show conversation** brings it back.
+- A key test could have said a key worked when it didn't. A second agent found this in the spec, before any code was written.
+- A background run started by the chosen agent would have been read aloud too. The checker suspected it, a live test confirmed it, and it was fixed.
 
-The window is drawn with the files in `web/` in Windows' WebView2, and nothing is served or loaded from the internet by it. If pywebview or WebView2 is missing, or with `python app.py --classic`, the older tkinter window opens instead. It is a fallback and gets no new features.
+The window's design follows UI guidance I adapted from [Impeccable](https://github.com/pbakaus/impeccable) by Paul Bakaus.
 
-### Memory between calls
-The assistant keeps short, dated facts between calls: lasting goals, preferences, decisions, people and projects it hears about, plus anything you ask it to remember. Say "forget that" or "that's changed" to update them. A notice under **Details** shows what was saved, updated or forgotten; warnings and failures also show outside it.
+## Setup
 
-- Click **Open memory** to read, edit or delete entries in Notepad. They are plain text, one fact per line, in `%LOCALAPPDATA%\WorkspaceVoice\memories.md`. Your edits apply from the next call. If you edit during a call, save promptly and reopen the file before editing again, because Notepad can overwrite what the assistant saved while it was open.
-- Only one Workspace Voice window can be open. Opening it again brings the first window forward.
-- Memory holds 8,000 characters and warns from 80%. When it is full, new facts are refused and nothing is removed for you.
-- The saved facts are sent to OpenAI at the start of every call. Keep passwords, keys and card, bank or ID numbers out of the file. The app refuses to save some common kinds, but it cannot catch them all.
+You need Windows, Python 3.13 (older versions are untested), and [OpenAI](https://platform.openai.com/) and [ElevenLabs](https://elevenlabs.io/) API keys. **Both services charge for use.**
 
-### Hearing one Herdr agent
-Click the speaker button on a Claude Code, Antigravity CLI, Codex CLI or Gemini CLI pane in Herdr to have that agent's replies read aloud in your chosen voice. This opens the app if needed. Click it again to turn it off, or click another agent's button to switch. The window shows which agent is on.
+In PowerShell, from this folder:
 
-- Only one agent is read at a time, and it always starts off: closing the app turns it off, and so does the agent ending.
-- Reading a reply uses only ElevenLabs, not OpenAI or the microphone (talking to the agent, below, uses both). The text of each reply is sent to ElevenLabs.
-- Code blocks, tables and web addresses are skipped. Long replies are read in full, as in calls; click Interrupt to stop.
-- Replies that arrive during a call wait until it ends. Only the newest waiting reply is read.
-- **Interrupt** stops a reading and **Replay reply** repeats the last one.
-- While an agent is on, its pane also has **Start call**, **Stop call**, **Interrupt** and **Replay reply** buttons. They press the same buttons in the app, so they are dimmed when those are. **Start call** turns on the microphone, as in the app. A press the app can't act on within 5 seconds is dropped, except **Send** and **Interrupt** while you are being recorded (below), because the microphone is on until then. Turning the agent off doesn't end a call, so the app comes forward to show its Stop button.
+```powershell
+py -m venv "$env:LOCALAPPDATA\WorkspaceVoice\venv"
+& "$env:LOCALAPPDATA\WorkspaceVoice\venv\Scripts\python.exe" -m pip install -r requirements.txt
+```
 
-#### Talking to the agent
-Click the microphone button on that agent's pane, or **Talk to agent** in the app, and speak. Click it again (now **Send**) when you are done. Your words are typed into the agent and submitted right away, and its reply is read aloud.
+Then double-click **Open Workspace Voice.cmd**. The first time, it asks for your keys, a voice, a microphone and speakers.
 
-- The microphone is on only between the two clicks. **Interrupt** cancels: nothing is sent. It also works while your words are being turned into text, but not once they are being sent.
-- The recording is sent to OpenAI to become text, using the microphone chosen in Settings. It is kept in memory only, never in a file, and your words are not logged.
-- The message goes to the agent whose voice was on when you started. If you switch agents, turn the voice off or the agent ends, nothing is sent.
-- Nothing is typed while the agent waits for a permission or an answer. Answer it in its pane first.
-- If your words could not be sent, they stay in the window to copy, and the status line says why. If it says they may or may not have arrived, or may not have been submitted, look at the agent's pane before sending them again.
-- After 5 minutes the microphone turns off. The words are shown in the app but not sent.
-- Marks that agents read as commands (`/ ! # @ $`) are removed from the start of a message, so you can't run a command by voice.
-- If you have an unfinished message typed in the agent's pane, Herdr waits up to a minute for you to finish it before typing yours.
-- Talking and calls can't overlap. Agent replies that arrive while you talk wait until your message is sent, canceled or failed.
+Voice chat works on its own. Talking to agents also needs Herdr and the pieces in [`herdr/`](herdr/README.md), which take some manual setup.
 
-Each agent runs `Agents/Scripts/speak.ps1` from a hook when it finishes a reply. The hook must be set up once in that agent's own settings:
+## Tests
 
-| Agent | Hook | Command ends with | Reply comes from |
-|---|---|---|---|
-| Claude Code | `Stop` | `speak.ps1` | `last_assistant_message` |
-| Antigravity CLI | `Stop` | `speak.ps1 -Agent antigravity` | the latest reply in the file at `transcriptPath` |
-| Codex CLI | `Stop` | `speak.ps1 -Agent codex` | `last_assistant_message` |
-| Gemini CLI | `AfterAgent` | `speak.ps1 -Agent gemini` | `prompt_response` |
+```powershell
+$python = "$env:LOCALAPPDATA\WorkspaceVoice\venv\Scripts\python.exe"
+& $python -m pip install playwright
+& $python -m playwright install chromium
+& $python -B -m unittest
+```
 
-- **Codex CLI**: start it with `codex --no-daemon`, so its hooks run in the Herdr terminal, and approve the hook once with `/hooks`.
-- **Antigravity CLI**: a turn that was canceled or ended in an error is not read.
-- Always pass `-Agent` for Antigravity and Gemini. They expect an answer from the hook even while nothing is read aloud.
-- An agent that Claude Code runs inside its own terminal, such as `codex exec`, is not read. This relies on the `CLAUDECODE` variable, so don't run `hc server start` from inside Claude Code: other agents' terminals could then inherit it and stay silent.
-- Agents run inside Codex, Antigravity or Gemini are not told apart, except `claude -p`. If their hook is set up, their replies are read as the pane's own.
+The tests use stand-ins for OpenAI and ElevenLabs, so they need no keys and cost nothing.
 
-The hook passes replies to the app through `%LOCALAPPDATA%\WorkspaceVoice\agent-voice`, where each is deleted as soon as it is read. The buttons in Herdr use the same folder.
+## Known limits
 
-### Encrypted Settings File
-Settings, including saved keys, are stored encrypted for your Windows account in:
-`%LOCALAPPDATA%\WorkspaceVoice\settings.dat`
+- Windows only, and tested on one computer.
+- One agent at a time.
+- Unplugging and reconnecting a USB headset during a live call has only been tested in simulation.
+- The Herdr buttons have no automated tests of their own.
 
-## Usage
+## License
 
-### Quick Launch
-
-1. **Windows**:
-   - Double-click `launch.bat` to start the voice system
-   - Or run: `python launcher.py`
-
-2. **Command Line**:
-   ```bash
-   cd Code/workspace-voice
-   python launcher.py
-   ```
-
-### Setup Requirements
-
-1. Install dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-2. Open the app and enter your API keys under Settings, or set them as Windows environment variables (see Configuration).
-
-## Troubleshooting
-
-If the app says to enter your API keys, or a service refuses one:
-
-1. Open Settings. The line under each key field says whether the key saved there or the Windows one is in use.
-2. Click **Test** beside each key to check it.
-3. A change to a Windows environment variable applies when the app is opened again.
-
-## Files Included
-
-- `voice.py`: Main voice processing module with all improvements
-- `memory.py`: What the assistant remembers between calls
-- `agent_voice.py`: Which Herdr agent is read aloud, and its replies
-- `talk.py`: Records a message for the Herdr agent, turns it into text and sends it
-- `engine.py`: Everything the app does apart from drawing the window: settings, keys, calls and the agent
-- `app.py`: Starts the app and chooses the window
-- `window.py`: The window's Python side: runs the engine and answers the page's calls
-- `web/`: The page the window shows
-- `classic.py`: The older tkinter window
-- `settings.py`: The encrypted settings file
-- `launcher.py`: Simple launcher script
-- `launch.bat`: Windows batch file for easy launching
-- `README.md`: This documentation file
+[MIT](LICENSE), except `herdr/voice-pane/`, which is based on Herdr's code and uses the [Apache License 2.0](herdr/voice-pane/LICENSE).

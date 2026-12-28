@@ -34,7 +34,7 @@ CLOSE_TIMEOUT = 3  # Longest the window or a new call waits for a cut reading to
 
 AGENT_ENDED = "The agent is no longer running, so nothing was sent."
 
-DEFAULT_VOICE = "nCS9KsZnxxk2JLwnb4tJ"
+DEFAULT_VOICE = "JBFqnCBsd6RMkjVDRZzb"  # George, one of ElevenLabs' stock voices
 DEVICE_NOTICE = "A saved audio device is unavailable. Reconnect it or choose Windows default."
 # For each service: its name in the settings file, its Windows variable, and its name in messages
 KEYS = {"openai": ("openai_key", "OPENAI_API_KEY", "OpenAI"),

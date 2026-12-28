@@ -316,18 +316,11 @@ def publish_controls(controls):
 # Starting the app
 
 def app_command():
-    """Return the command and environment that open the app, choosing Python as its launcher does."""
-    environment = dict(os.environ)
+    """Return the command and environment that open the app, with the same Python as its launcher."""
     python = APP_DATA / "venv/Scripts/pythonw.exe"
     if not python.is_file():
-        python = Path("C:/Python313/pythonw.exe")
-        packages = next((folder for parent in APP.parents
-                         if ((folder := parent / "Agents/.snapshot/workspace-voice-test-deps") / "sounddevice.py").is_file()),
-                        None)
-        if packages is None or not python.is_file():
-            raise FileNotFoundError("Workspace Voice needs Python and its audio dependencies")
-        environment["PYTHONPATH"] = str(packages)
-    return [str(python), "-B", str(APP), KEEP_AGENT], environment
+        raise FileNotFoundError("Workspace Voice is not set up yet. See Setup in README.md.")
+    return [str(python), "-B", str(APP), KEEP_AGENT], dict(os.environ)
 
 
 def start_app():

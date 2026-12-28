@@ -33,12 +33,9 @@ POWERSHELL = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/p
 
 
 def find_hook():
-    """Return the speak.ps1 to test: a given one, or the installed one. Never an older one, which uses the network."""
-    given = os.getenv("WORKSPACE_VOICE_HOOK")
-    for path in [Path(given)] if given else [parent / "Agents/Scripts/speak.ps1" for parent in HERE.parents]:
-        if path.is_file() and "WORKSPACE_VOICE_MUTEX" in path.read_text(encoding="utf-8"):
-            return path
-    return None
+    """Return the speak.ps1 to test: a given one, or this repo's. Never an older one, which uses the network."""
+    path = Path(os.getenv("WORKSPACE_VOICE_HOOK") or HERE / "herdr/speak.ps1")
+    return path if path.is_file() and "WORKSPACE_VOICE_MUTEX" in path.read_text(encoding="utf-8") else None
 
 
 HOOK = find_hook()
@@ -356,15 +353,10 @@ class SingleInstanceTests(AgentVoiceTest):
         window.assert_not_called()
 
     def test_runtime_matches_the_launcher(self):
-        workspace = self.local / "Workspace"
-        packages = workspace / "Agents/.snapshot/workspace-voice-test-deps"
-        packages.mkdir(parents=True)
-        (packages / "sounddevice.py").touch()
-        for location in ("Code/workspace-voice/app.py", "Code/workspace-voice-wt/agent-voice/app.py"):
-            with patch("agent_voice.APP", workspace / location), patch("agent_voice.APP_DATA", self.local):
-                command, environment = agent_voice.app_command()
-            self.assertEqual(command, [r"C:\Python313\pythonw.exe", "-B", str(workspace / location), agent_voice.KEEP_AGENT])
-            self.assertEqual(environment["PYTHONPATH"], str(packages))
+        with patch("agent_voice.APP_DATA", self.local), self.assertRaises(FileNotFoundError):
+            agent_voice.app_command()
+        self.assertIn(r"%LOCALAPPDATA%\WorkspaceVoice\venv\Scripts\pythonw.exe",
+                      (HERE / "Open Workspace Voice.cmd").read_text(encoding="utf-8"))
         python = self.local / "venv/Scripts/pythonw.exe"
         python.parent.mkdir(parents=True)
         python.touch()
@@ -900,7 +892,7 @@ class PrivacyTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("Private" in " ".join(log.output), not private)
 
 
-@unittest.skipUnless(HOOK, "The new speak.ps1 is not installed. Set WORKSPACE_VOICE_HOOK to its path.")
+@unittest.skipUnless(HOOK, "No current speak.ps1. Set WORKSPACE_VOICE_HOOK to its path.")
 class HookTests(AgentVoiceTest):
     TEXT = "Café – “curly” it’s 日本 <b> & \\path\\\nline two"
 
